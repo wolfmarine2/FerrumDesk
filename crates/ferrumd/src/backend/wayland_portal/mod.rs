@@ -1,0 +1,112 @@
+pub mod pipewire;
+pub mod portal;
+pub mod spa_pod;
+
+use anyhow::{Context, Result};
+use fdp_protocol::{
+    Capabilities, DisplayInfo, KeyEvent, PointerButton, PointerMove, PointerScroll,
+};
+
+use crate::backend::clipboard_cli::{read_clipboard_via_cli, write_clipboard_via_cli};
+use crate::backend::wayland_portal::pipewire::PipeWireReceiver;
+use crate::backend::wayland_portal::portal::PortalSession;
+use crate::backend::{CapturedFrame, DesktopBackend};
+use crate::session::SessionContext;
+
+/// Wayland XDG Desktop Portal + runtime-loaded PipeWire backend.
+///
+/// Works seamlessly across GNOME (Mutter), KDE Plasma (KWin), COSMIC, Ubuntu Wayland,
+/// Fedora Wayland, Debian Wayland, and other freedesktop portal compositors with zero
+/// compile-time `libdbus` or `libpipewire` link dependencies.
+pub struct WaylandPortalBackend {
+    portal: PortalSession,
+    receiver: PipeWireReceiver,
+    last_frame: Option<CapturedFrame>,
+    last_clipboard: Option<String>,
+}
+
+impl WaylandPortalBackend {
+    pub fn connect(_ctx: &SessionContext) -> Result<Self> {
+        let (portal, pw_fd) = PortalSession::open()?;
+        let primary = portal
+            .streams
+            .first()
+            .context("Portal session did not expose any monitor stream")?;
+        let receiver = PipeWireReceiver::connect(pw_fd, primary.node_id, primary.display.id, 60)?;
+
+        Ok(Self {
+            portal,
+            receiver,
+            last_frame: None,
+            last_clipboard: None,
+        })
+    }
+}
+
+impl DesktopBackend for WaylandPortalBackend {
+    fn name(&self) -> &'static str {
+        "wayland-portal-pipewire"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let mut caps = Capabilities::all_standard();
+        caps = Capabilities(caps.0 & !Capabilities::DYNAMIC_RESIZE);
+        caps
+    }
+
+    fn displays(&mut self) -> Result<Vec<DisplayInfo>> {
+        let mut displays: Vec<DisplayInfo> = self
+            .portal
+            .streams
+            .iter()
+            .map(|s| s.display.clone())
+            .collect();
+        // Update reported geometry once PipeWire delivers negotiated stream dimensions
+        if let Some(ref frame) = self.last_frame {
+            if let Some(d) = displays.first_mut() {
+                d.width = frame.width;
+                d.height = frame.height;
+            }
+        }
+        Ok(displays)
+    }
+
+    fn capture_frame(&mut self, _display_id: Option<u32>) -> Result<Option<CapturedFrame>> {
+        if let Some(frame) = self.receiver.take_latest_frame() {
+            self.last_frame = Some(frame.clone());
+            return Ok(Some(frame));
+        }
+        Ok(None)
+    }
+
+    fn inject_pointer_move(&mut self, ev: PointerMove) -> Result<()> {
+        self.portal.notify_pointer_move(ev)
+    }
+
+    fn inject_pointer_button(&mut self, ev: PointerButton) -> Result<()> {
+        self.portal.notify_pointer_button(ev)
+    }
+
+    fn inject_pointer_scroll(&mut self, ev: PointerScroll) -> Result<()> {
+        self.portal.notify_pointer_scroll(ev)
+    }
+
+    fn inject_key(&mut self, ev: KeyEvent) -> Result<()> {
+        self.portal.notify_key(ev)
+    }
+
+    fn read_clipboard_text(&mut self) -> Result<Option<String>> {
+        let text = read_clipboard_via_cli(true)?;
+        if let Some(ref t) = text {
+            if self.last_clipboard.as_deref() == Some(t.as_str()) {
+                return Ok(None);
+            }
+        }
+        Ok(text)
+    }
+
+    fn write_clipboard_text(&mut self, text: &str) -> Result<()> {
+        self.last_clipboard = Some(text.to_string());
+        write_clipboard_via_cli(text, true)
+    }
+}

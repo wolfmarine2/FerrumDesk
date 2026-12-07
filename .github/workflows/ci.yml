@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-check-and-test:
+    name: Linux Build, Clippy, Tests & Xvfb E2E
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Xvfb & runtime test utilities
+        run: sudo apt-get update && sudo apt-get install -y xvfb xclip libpipewire-0.3-0t64
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit & Xvfb end-to-end tests
+        run: cargo test --workspace -- --nocapture
+
+      - name: Build release binary & verify zero display C .so dependencies
+        run: |
+          cargo build --workspace --release
+          ldd target/release/ferrumd
+          ! ldd target/release/ferrumd | grep -iE 'libX11|libxcb|libdbus|libwayland|libpipewire|libdrm'
+
+  windows-client-check:
+    name: Windows Client Check (FerrumTerm compatibility)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check cross-platform fdp-protocol & fdp-client on Windows
+        run: cargo test -p fdp-protocol -p fdp-client

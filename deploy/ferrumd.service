@@ -1,0 +1,13 @@
+[Unit]
+Description=FerrumDesk Linux Remote Desktop Daemon (ferrumd)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ferrumd --listen 127.0.0.1:14900 --fps 60
+Restart=on-failure
+RestartSec=3
+Environment=FERRUMD_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

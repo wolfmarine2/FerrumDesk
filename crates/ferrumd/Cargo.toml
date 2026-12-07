@@ -1,0 +1,37 @@
+[package]
+name = "ferrumd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Single-binary pure-Rust Linux remote desktop daemon speaking Ferrum Desktop Protocol (FDP)"
+
+[[bin]]
+name = "ferrumd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+dirs.workspace = true
+fdp-protocol.workspace = true
+libc.workspace = true
+libloading.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
+x11rb.workspace = true
+xxhash-rust.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+fdp-client.workspace = true

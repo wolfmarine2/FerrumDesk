@@ -1,0 +1,22 @@
+[package]
+name = "fdp-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Ferrum Desktop Protocol (FDP) wire framing, messages, cross-platform keymap, and hybrid tile codecs"
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+jpeg-encoder.workspace = true
+lz4_flex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+xxhash-rust.workspace = true
+zstd.workspace = true
+zune-jpeg.workspace = true

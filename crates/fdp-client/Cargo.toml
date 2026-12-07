@@ -1,0 +1,25 @@
+[package]
+name = "fdp-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cross-platform pure-Rust Ferrum Desktop Protocol (FDP) client library and CLI tool"
+
+[[bin]]
+name = "fdp-cli"
+path = "src/bin/fdp_cli.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+fdp-protocol.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

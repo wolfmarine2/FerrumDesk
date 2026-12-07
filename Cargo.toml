@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fdp-protocol",
+    "crates/ferrumd",
+    "crates/fdp-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["zhangzc"]
+repository = "https://github.com/wolfmarine2/FerrumDesk"
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+jpeg-encoder = "0.6"
+libc = "0.2"
+libloading = "0.8"
+lz4_flex = "0.11"
+png = "0.17"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.13", features = ["shm", "damage", "randr", "xfixes", "xtest"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+zstd = { version = "0.13", default-features = false }
+zune-jpeg = "0.4"
+
+# Workspace crates
+fdp-protocol = { path = "crates/fdp-protocol" }
+fdp-client = { path = "crates/fdp-client" }
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = 3
+codegen-units = 1
