@@ -2,6 +2,21 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.1] - 2026-12-08
+
+### Fixed
+- **Wayland GNOME / KDE Portal (`wayland-portal`)**:
+  - Removed invalid `persist_mode` and `restore_token` arguments from `ScreenCast.SelectSources` inside combined `RemoteDesktop + ScreenCast` sessions (per XDG Desktop Portal spec, persistence belongs exclusively to `RemoteDesktop.SelectDevices`), fixing `SelectSources` rejection on Ubuntu 24.04 / 26.04 LTS GNOME Wayland.
+  - Added `SPA_PARAM_Buffers` negotiation (`SPA_DATA_MemPtr | SPA_DATA_MemFd` with unconstrained hardware-aligned stride), DMA-BUF `DMA_BUF_IOCTL_SYNC` read synchronization, 0-byte/corrupted PipeWire chunk skipping, stale `restore_token` cleanup, and bounded D-Bus Portal timeouts.
+  - Added `zvariant` unit test coverage for `a(ua{sv})` Portal stream parsing and `ObjectPath` `session_handle` decoding.
+- **X11 XRandR & Xwayland Black-Screen Prevention (`x11`)**:
+  - Fixed `X11Capturer::resize_display` reusing stale `config_timestamp` after disabling CRTC (`INVALID_CONFIG_TIME` blank screen), added same-size short-circuit, automatic CRTC rollback on rejected modes, and restricted handshake `initial_width/height` resize to `VIRTUAL_DISPLAY` backends only.
+  - Added automatic **Xwayland** detection (`XWAYLAND` extension & RandR output names) so `ferrumd` never silently streams an all-black Xwayland root window on Wayland desktops.
+  - Added periodic full-frame XXH3-64 hash sweeps so composited X11 desktops and late-starting virtual WMs never freeze on an empty `XDamage` black frame.
+- **Root SSH Session Discovery & Headless Virtual Sessions (`discover`, `virtual-xvfb`)**:
+  - Allowed `root` (`uid == 0`) SSH sessions to discover active UID ≥ 1000 graphical environments and `XAUTHORITY`, prioritizing zero-prompt `DRM/KMS` capture on Wayland.
+  - Reordered virtual session auto-launch to prefer full desktop environments (`startxfce4`, `mate-session`, `cinnamon-session`, `startlxqt`, `startlxde`, `icewm-session`) with `dbus-run-session` and sanitized X11 env, painted a clean slate-blue Xvfb root backdrop (`0x1B263B`), and auto-launched a starter terminal when only a bare WM or bare Xvfb is installed.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
