@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+/// Maximum supported FDP frame rate (covers 144 / 160 / 165 Hz high-refresh monitors).
+pub const MAX_FPS: u16 = 165;
+
 /// Transport mode for `ferrumd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum BackendChoice {
@@ -95,8 +98,8 @@ pub struct CliArgs {
     #[arg(long, env = "FERRUMD_DBUS_ADDRESS")]
     pub dbus_address: Option<String>,
 
-    /// Target frame rate cap (1..=120 FPS).
-    #[arg(long, default_value_t = 30)]
+    /// Maximum target frame rate cap (1..=165 FPS; clients negotiate up to this ceiling).
+    #[arg(long, default_value_t = MAX_FPS)]
     pub fps: u16,
 
     /// Initial lossy JPEG quality for high-entropy photo/video tiles (10..=100; >=95 forces lossless).

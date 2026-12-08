@@ -3,13 +3,14 @@
 //!
 //! Because `ferrumd` never links `libpipewire` at compile time, the single binary runs cleanly
 //! on minimal servers or X11-only machines that do not have PipeWire installed, while unlocking
-//! full 60 FPS PipeWire ScreenCast streaming on GNOME (Mutter), KDE Plasma (KWin), and COSMIC!
+//! high-refresh (up to 165 FPS) PipeWire ScreenCast streaming on GNOME (Mutter), KDE Plasma (KWin), and COSMIC!
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use libloading::{Library, Symbol};
@@ -214,7 +215,7 @@ struct StreamCallbackData {
     display_id: u32,
     logged_first_frame: AtomicBool,
     format: Mutex<Option<NegotiatedVideoFormat>>,
-    latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
+    latest_frame: Arc<(Mutex<Option<CapturedFrame>>, Condvar)>,
 }
 
 unsafe impl Send for StreamCallbackData {}
@@ -380,7 +381,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                         fmt.width, fmt.height, fmt.pixel_format, stride, d.type_
                     );
                 }
-                if let Ok(mut guard) = cb.latest_frame.lock() {
+                if let Ok(mut guard) = cb.latest_frame.0.lock() {
                     *guard = Some(CapturedFrame {
                         display_id: cb.display_id,
                         width: fmt.width as u16,
@@ -390,6 +391,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                         pixels,
                         damage_rects: None,
                     });
+                    cb.latest_frame.1.notify_one();
                 }
             }
         }
@@ -408,7 +410,7 @@ pub struct PipeWireReceiver {
     _hook: Box<SpaHook>,
     _events: Box<PwStreamEvents>,
     _cb_data: Box<StreamCallbackData>,
-    latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
+    latest_frame: Arc<(Mutex<Option<CapturedFrame>>, Condvar)>,
 }
 
 unsafe impl Send for PipeWireReceiver {}
@@ -474,7 +476,7 @@ impl PipeWireReceiver {
                 bail!("pw_stream_new failed");
             }
 
-            let latest_frame = Arc::new(Mutex::new(None));
+            let latest_frame = Arc::new((Mutex::new(None), Condvar::new()));
             let mut cb_data = Box::new(StreamCallbackData {
                 stream,
                 update_params_fn: api.pw_stream_update_params,
@@ -554,7 +556,25 @@ impl PipeWireReceiver {
 
     /// Take the most recently delivered PipeWire video frame (if any).
     pub fn take_latest_frame(&self) -> Option<CapturedFrame> {
-        self.latest_frame.lock().ok().and_then(|mut g| g.take())
+        self.latest_frame.0.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Block up to `timeout` until a PipeWire frame is ready in `latest_frame`.
+    pub fn wait_for_frame(&self, timeout: Duration) -> bool {
+        let Ok(guard) = self.latest_frame.0.lock() else {
+            return false;
+        };
+        if guard.is_some() {
+            return true;
+        }
+        match self
+            .latest_frame
+            .1
+            .wait_timeout_while(guard, timeout, |slot| slot.is_none())
+        {
+            Ok((g, _)) => g.is_some(),
+            Err(_) => false,
+        }
     }
 }
 

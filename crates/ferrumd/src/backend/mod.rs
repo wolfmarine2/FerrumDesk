@@ -5,6 +5,8 @@ pub mod wayland_portal;
 pub mod wayland_wlr;
 pub mod x11;
 
+use std::time::Duration;
+
 use anyhow::{bail, Result};
 use fdp_protocol::codec::Rect;
 use fdp_protocol::{
@@ -79,6 +81,15 @@ pub trait DesktopBackend: Send {
     /// Capture one frame for the requested display (or primary/virtual combined screen if `None`).
     /// Returns `Ok(None)` if no new frame is ready yet (e.g. non-blocking PipeWire/Wayland poll).
     fn capture_frame(&mut self, display_id: Option<u32>) -> Result<Option<CapturedFrame>>;
+
+    /// Block up to `timeout` waiting for the backend to produce a new frame.
+    ///
+    /// Event-driven backends (such as Wayland PipeWire) override this with a condition variable
+    /// so the server wakes immediately on compositor frame delivery without sleep-loop aliasing.
+    fn wait_for_frame(&mut self, timeout: Duration) -> bool {
+        std::thread::sleep(timeout);
+        false
+    }
 
     /// Poll current cursor image and position if supported.
     fn capture_cursor(&mut self) -> Result<Option<CursorSnapshot>> {

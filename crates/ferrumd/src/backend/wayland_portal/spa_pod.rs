@@ -25,6 +25,7 @@ pub const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
 pub const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x20001;
 pub const SPA_FORMAT_VIDEO_SIZE: u32 = 0x20003;
 pub const SPA_FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
+pub const SPA_FORMAT_VIDEO_MAX_FRAMERATE: u32 = 0x20005;
 
 pub const SPA_MEDIA_TYPE_VIDEO: u32 = 2;
 pub const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
@@ -284,12 +285,26 @@ pub fn build_video_enum_format_pod(max_fps: u32) -> SpaPodBuffer {
         (1, 1),
         (8192, 8192),
     );
+    let ceiling = u32::from(crate::config::MAX_FPS);
+    let target_fps = max_fps.clamp(1, ceiling);
     push_prop_choice_frac_range(
         &mut buf,
         SPA_FORMAT_VIDEO_FRAMERATE,
-        (max_fps.clamp(1, 120), 1),
+        (target_fps, 1),
         (0, 1),
-        (120, 1),
+        (ceiling, 1),
+    );
+    // Compositors like GNOME Mutter advertise variable framerate (0/1) plus a separate
+    // `maxFramerate` range whose default is often 60/1. Explicitly advertising
+    // `SPA_FORMAT_VIDEO_MAX_FRAMERATE` (non-mandatory, flags=0) lets high-refresh monitors
+    // (120/144/160/165 Hz) negotiate full refresh rate while remaining compatible with
+    // compositors that do not expose `maxFramerate`.
+    push_prop_choice_frac_range(
+        &mut buf,
+        SPA_FORMAT_VIDEO_MAX_FRAMERATE,
+        (target_fps, 1),
+        (0, 1),
+        (ceiling, 1),
     );
 
     let body_len = (buf.len() - body_start) as u32;
@@ -392,12 +407,42 @@ mod tests {
 
     #[test]
     fn spa_pod_roundtrip_parses_default_format() {
-        let pod = build_video_enum_format_pod(60);
+        let pod = build_video_enum_format_pod(160);
         assert_eq!(pod.as_ptr() as usize % 8, 0);
         let parsed = parse_video_format_pod(pod.as_bytes()).expect("valid SPA format pod");
         assert_eq!(parsed.width, 1920);
         assert_eq!(parsed.height, 1080);
         assert_eq!(parsed.pixel_format, PixelFormat::Bgrx8888);
+
+        let bytes = pod.as_bytes();
+        let obj_size = read_u32(bytes, 0).unwrap() as usize;
+        let mut pos = 16;
+        let end = 8 + obj_size;
+        let mut found_fr = None;
+        let mut found_max_fr = None;
+        while pos + 16 <= end {
+            let key = read_u32(bytes, pos).unwrap();
+            let val_size = read_u32(bytes, pos + 8).unwrap() as usize;
+            let val_type = read_u32(bytes, pos + 12).unwrap();
+            let val_start = pos + 16;
+            if (key == SPA_FORMAT_VIDEO_FRAMERATE || key == SPA_FORMAT_VIDEO_MAX_FRAMERATE)
+                && val_type == SPA_TYPE_CHOICE
+                && val_size >= 40
+            {
+                let def_num = read_u32(bytes, val_start + 16).unwrap();
+                let min_num = read_u32(bytes, val_start + 24).unwrap();
+                let max_num = read_u32(bytes, val_start + 32).unwrap();
+                if key == SPA_FORMAT_VIDEO_FRAMERATE {
+                    found_fr = Some((def_num, min_num, max_num));
+                } else {
+                    found_max_fr = Some((def_num, min_num, max_num));
+                }
+            }
+            pos = align8(val_start + val_size);
+        }
+        let max_fps = u32::from(crate::config::MAX_FPS);
+        assert_eq!(found_fr, Some((160, 0, max_fps)));
+        assert_eq!(found_max_fr, Some((160, 0, max_fps)));
     }
 
     #[test]

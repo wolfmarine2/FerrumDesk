@@ -2,6 +2,8 @@ pub mod pipewire;
 pub mod portal;
 pub mod spa_pod;
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use fdp_protocol::{
     Capabilities, DisplayInfo, KeyEvent, PointerButton, PointerMove, PointerScroll,
@@ -41,7 +43,7 @@ impl WaylandPortalBackend {
             pw_fd,
             primary.node_id,
             primary.display.id,
-            60,
+            u32::from(crate::config::MAX_FPS),
         )?;
 
         Ok(Self {
@@ -89,6 +91,10 @@ impl DesktopBackend for WaylandPortalBackend {
             return Ok(Some(frame));
         }
         Ok(None)
+    }
+
+    fn wait_for_frame(&mut self, timeout: Duration) -> bool {
+        self.receiver.wait_for_frame(timeout)
     }
 
     fn inject_pointer_move(&mut self, ev: PointerMove) -> Result<()> {

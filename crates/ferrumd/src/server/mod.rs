@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::backend::open_best_backend;
-use crate::config::CliArgs;
+use crate::config::{CliArgs, MAX_FPS};
 use crate::metrics::MetricsTracker;
 use crate::session::SessionContext;
 
@@ -173,10 +173,9 @@ where
             let mut clipboard_seq = 1u64;
             let mut last_clipboard_poll = Instant::now();
             let mut last_frame_sent_at = Instant::now();
+            let mut next_frame_at = Instant::now();
 
             while !stop_worker.load(Ordering::Relaxed) {
-                let tick_start = Instant::now();
-
                 // Drain all pending input/control commands immediately for ultra-low latency
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
@@ -218,7 +217,8 @@ where
                         },
                         BackendCommand::QualityHint(q) => {
                             if q.target_fps > 0 {
-                                current_fps = u64::from(q.target_fps.clamp(1, 120));
+                                current_fps = u64::from(q.target_fps.clamp(1, MAX_FPS));
+                                next_frame_at = Instant::now();
                             }
                             encoder.update_config(q.quality, q.lossless_text);
                             if q.request_keyframe {
@@ -243,17 +243,26 @@ where
                     break;
                 }
 
-                // Backpressure pacing: never accumulate more than 3 unacked frames on slow links
+                let target_interval = Duration::from_micros(1_000_000 / current_fps.max(1));
+                let now = Instant::now();
+                let frame_due = now >= next_frame_at;
+
+                // Adaptive backpressure pacing: scale the in-flight window with target FPS
+                // (3 frames at <=60 FPS, up to 8 frames at 160-165 FPS, ~50ms pipeline slack)
+                // so high-refresh streaming isn't starved by RTT/decode turnaround.
+                let max_in_flight = (current_fps / 20).clamp(3, 8);
                 let acked = acked_worker.load(Ordering::Relaxed);
                 let in_flight = frame_id.saturating_sub(acked);
                 let pacing_ok = !use_ack_pacing
-                    || in_flight < 3
+                    || in_flight < max_in_flight
                     || last_frame_sent_at.elapsed() > Duration::from_millis(250);
 
-                if pacing_ok {
+                let mut got_frame = false;
+                if frame_due && pacing_ok {
                     let cap_start = Instant::now();
                     match backend.capture_frame(active_display_id) {
                         Ok(Some(captured)) => {
+                            got_frame = true;
                             let capture_us = cap_start.elapsed().as_micros() as u64;
                             let enc_start = Instant::now();
                             match encoder.encode_frame(
@@ -297,17 +306,25 @@ where
                                 }
                                 Err(e) => warn!("tile encoding error: {e:#}"),
                             }
+                            let base =
+                                if now.saturating_duration_since(next_frame_at) > target_interval {
+                                    now
+                                } else {
+                                    next_frame_at
+                                };
+                            next_frame_at = (base + target_interval).max(Instant::now());
                         }
                         Ok(None) => {}
                         Err(e) => {
                             warn!("capture_frame error: {e:#}");
                             std::thread::sleep(Duration::from_millis(50));
+                            next_frame_at = Instant::now();
                         }
                     }
                 }
 
                 // Poll cursor updates (send pixel data only on shape hash change)
-                if negotiated_caps.contains(Capabilities::CURSOR_SHAPE) {
+                if frame_due && negotiated_caps.contains(Capabilities::CURSOR_SHAPE) {
                     if let Ok(Some(cur)) = backend.capture_cursor() {
                         let shape_changed = cur.hash != last_cursor_hash;
                         let pos_changed = (cur.x, cur.y) != last_cursor_pos;
@@ -358,11 +375,24 @@ where
                     let _ = worker_tx.try_send(FdpMessage::ServerStats(stats));
                 }
 
-                // Sleep remaining frame budget
-                let target_interval = Duration::from_micros(1_000_000 / current_fps.max(1));
-                let spent = tick_start.elapsed();
-                if spent < target_interval {
-                    std::thread::sleep((target_interval - spent).min(Duration::from_millis(16)));
+                // Wait cleanly for the next frame slot (or immediate PipeWire wake-up)
+                // using bounded slices so incoming input commands are always dispatched promptly.
+                let max_input_slice = if current_fps >= 60 {
+                    Duration::from_millis(4)
+                } else {
+                    Duration::from_millis(8)
+                };
+                if frame_due && pacing_ok && !got_frame {
+                    backend.wait_for_frame(max_input_slice);
+                } else {
+                    let wait = if !pacing_ok {
+                        Duration::from_millis(2)
+                    } else {
+                        next_frame_at.saturating_duration_since(Instant::now())
+                    };
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait.min(max_input_slice));
+                    }
                 }
             }
             debug!("backend capture/input worker exited cleanly");
@@ -408,7 +438,9 @@ where
 
     let negotiated_caps = backend_caps.intersect(client_hello.capabilities);
     let tile_size = client_hello.tile_size.clamp(16, 256);
-    let target_fps = client_hello.preferred_fps.clamp(1, args.fps.clamp(1, 120));
+    let target_fps = client_hello
+        .preferred_fps
+        .clamp(1, args.fps.clamp(1, MAX_FPS));
     let auth_required = args.auth_token.is_some();
 
     let server_hello = ServerHello {
