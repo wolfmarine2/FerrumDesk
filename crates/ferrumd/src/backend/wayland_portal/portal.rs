@@ -4,6 +4,7 @@
 //! Persists the Portal `restore_token` under `$XDG_STATE_HOME/ferrumd/portal-restore.json`
 //! so subsequent reconnects from FerrumTerm skip redundant user approval dialogs!
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -38,9 +39,15 @@ struct PortalRestoreState {
 pub struct PortalStreamInfo {
     pub node_id: u32,
     pub display: DisplayInfo,
-    /// Logical coordinate size reported by the Portal (`props["size"]`), used to map
-    /// `NotifyPointerMotionAbsolute` accurately under GNOME HiDPI / fractional scaling.
+    /// Logical coordinate size reported by the Portal (`props["size"]`).
     pub logical_size: Option<(u32, u32)>,
+    /// Actual PipeWire negotiated video stream pixel dimensions (`frame.width x frame.height`).
+    /// Under GNOME Mutter fractional/HiDPI scaling (`scale-monitor-framebuffer`), Mutter's
+    /// `meta_screen_cast_monitor_stream_transform_position` divides incoming stream coordinates
+    /// by `scale = pixel_size / logical_size`, so absolute stream coordinates must target
+    /// `pixel_size` (with automatic anchor+relative fallback if `xdg-desktop-portal` rejects
+    /// coordinates outside `logical_size`).
+    pub pixel_size: Option<(u32, u32)>,
 }
 
 /// Active XDG Desktop Portal RemoteDesktop + ScreenCast session.
@@ -50,6 +57,12 @@ pub struct PortalSession {
     session_handle: OwnedObjectPath,
     pub streams: Vec<PortalStreamInfo>,
     pub has_input: bool,
+    /// Set automatically if `xdg-desktop-portal` rejects `NotifyPointerMotionAbsolute` beyond
+    /// `logical_size` (`Invalid position`) while `pixel_size > logical_size`.
+    portal_clamps_abs_to_logical: Cell<bool>,
+    /// Last known cursor position in logical compositor coordinates for flicker-free relative
+    /// delta extension beyond `logical_size`.
+    last_logical_pos: Cell<Option<(f64, f64)>>,
 }
 
 impl PortalSession {
@@ -248,6 +261,8 @@ impl PortalSession {
                 session_handle,
                 streams,
                 has_input,
+                portal_clamps_abs_to_logical: Cell::new(false),
+                last_logical_pos: Cell::new(None),
             },
             owned_fd,
         ))
@@ -303,9 +318,34 @@ impl PortalSession {
                 session_handle,
                 streams,
                 has_input: false,
+                portal_clamps_abs_to_logical: Cell::new(false),
+                last_logical_pos: Cell::new(None),
             },
             owned_fd,
         ))
+    }
+
+    /// Update the live PipeWire pixel dimensions negotiated for a Portal stream.
+    pub fn update_stream_pixel_size(&mut self, display_id: u32, width: u16, height: u16) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let target = Some((u32::from(width), u32::from(height)));
+        let idx = self
+            .streams
+            .iter()
+            .position(|s| s.display.id == display_id)
+            .unwrap_or(0);
+        if let Some(stream) = self.streams.get_mut(idx) {
+            if stream.pixel_size != target {
+                info!(
+                    "Portal stream {} geometry updated: logical={:?}, pipewire_pixels={}x{}",
+                    stream.node_id, stream.logical_size, width, height
+                );
+                stream.pixel_size = target;
+                self.last_logical_pos.set(None);
+            }
+        }
     }
 
     pub fn notify_pointer_move(&self, ev: PointerMove) -> Result<()> {
@@ -320,37 +360,90 @@ impl PortalSession {
         else {
             return Ok(());
         };
-        // Map into the Portal's logical stream coordinates when reported (critical on GNOME
-        // HiDPI / fractional scaling where PipeWire pixels != logical stream coordinates!).
-        let (target_x, target_y) = if let Some((lw, lh)) = stream.logical_size {
-            if lw > 1
-                && lh > 1
-                && (ev.normalized_x > 0 || ev.normalized_y > 0 || (ev.x == 0 && ev.y == 0))
-            {
-                let x = (f64::from(ev.normalized_x) / 65535.0) * f64::from(lw.saturating_sub(1));
-                let y = (f64::from(ev.normalized_y) / 65535.0) * f64::from(lh.saturating_sub(1));
-                (x, y)
-            } else {
-                (
-                    f64::from(ev.x.max(0)).min(f64::from(lw.saturating_sub(1))),
-                    f64::from(ev.y.max(0)).min(f64::from(lh.saturating_sub(1))),
-                )
-            }
-        } else {
-            (f64::from(ev.x.max(0)), f64::from(ev.y.max(0)))
-        };
 
+        let mapped = map_portal_pointer_coords(stream, ev);
         let opts: HashMap<&str, Value<'_>> = HashMap::new();
-        let _: () = self.rd_proxy.call(
-            "NotifyPointerMotionAbsolute",
-            &(
-                self.session_handle.as_ref(),
-                opts,
-                stream.node_id,
-                target_x,
-                target_y,
-            ),
-        )?;
+
+        // Check if this point exceeds the portal's reported logical bounds (happens on GNOME
+        // Mutter with fractional/HiDPI scaling > 100%, where `pixel_size > logical_size` and
+        // Mutter divides incoming stream coordinates by `scale = pixel_size / logical_size`).
+        let exceeds_logical = mapped.logical_bounds.is_some_and(|(lw, lh)| {
+            mapped.stream_x > f64::from(lw.saturating_sub(1))
+                || mapped.stream_y > f64::from(lh.saturating_sub(1))
+        });
+
+        if !exceeds_logical || !self.portal_clamps_abs_to_logical.get() {
+            match self.rd_proxy.call::<_, _, ()>(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    self.session_handle.as_ref(),
+                    opts.clone(),
+                    stream.node_id,
+                    mapped.stream_x,
+                    mapped.stream_y,
+                ),
+            ) {
+                Ok(()) => {
+                    self.last_logical_pos
+                        .set(Some((mapped.logical_x, mapped.logical_y)));
+                    return Ok(());
+                }
+                Err(err) if exceeds_logical => {
+                    info!(
+                        "Portal NotifyPointerMotionAbsolute rejected stream coords ({:.1}, {:.1}) \
+                         beyond logical_size {:?} ({err}); switching to drift-free relative extension \
+                         (scale={:.2}x{:.2})",
+                        mapped.stream_x,
+                        mapped.stream_y,
+                        mapped.logical_bounds,
+                        mapped.scale_x,
+                        mapped.scale_y
+                    );
+                    self.portal_clamps_abs_to_logical.set(true);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        // Fallback when `xdg-desktop-portal`'s `check_position` clamps absolute calls to
+        // `logical_size`: move smoothly in logical space via `NotifyPointerMotion(dx, dy)`
+        // from the last known logical position (or anchor once at the clamped edge first so
+        // there is zero drift and zero cursor flicker in the right/bottom strips).
+        if let Some((prev_lx, prev_ly)) = self.last_logical_pos.get() {
+            let dx = mapped.logical_x - prev_lx;
+            let dy = mapped.logical_y - prev_ly;
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                let _: () = self.rd_proxy.call(
+                    "NotifyPointerMotion",
+                    &(self.session_handle.as_ref(), opts, dx, dy),
+                )?;
+            }
+        } else if let Some((lw, lh)) = mapped.logical_bounds {
+            let max_abs_x = f64::from(lw.saturating_sub(1));
+            let max_abs_y = f64::from(lh.saturating_sub(1));
+            let anchor_x = mapped.stream_x.min(max_abs_x);
+            let anchor_y = mapped.stream_y.min(max_abs_y);
+            let _: () = self.rd_proxy.call(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    self.session_handle.as_ref(),
+                    opts.clone(),
+                    stream.node_id,
+                    anchor_x,
+                    anchor_y,
+                ),
+            )?;
+            let dx = (mapped.stream_x - anchor_x) / mapped.scale_x;
+            let dy = (mapped.stream_y - anchor_y) / mapped.scale_y;
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                let _: () = self.rd_proxy.call(
+                    "NotifyPointerMotion",
+                    &(self.session_handle.as_ref(), opts, dx, dy),
+                )?;
+            }
+        }
+        self.last_logical_pos
+            .set(Some((mapped.logical_x, mapped.logical_y)));
         Ok(())
     }
 
@@ -444,6 +537,58 @@ impl Drop for PortalSession {
         ) {
             let _: std::result::Result<(), _> = sess_proxy.call("Close", &());
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MappedPortalPointer {
+    /// Target coordinate in PipeWire stream pixel space (what GNOME Mutter's
+    /// `meta_screen_cast_monitor_stream_transform_position` divides by `scale`).
+    stream_x: f64,
+    stream_y: f64,
+    /// Equivalent coordinate in logical compositor space (`stream / scale`).
+    logical_x: f64,
+    logical_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+    logical_bounds: Option<(u32, u32)>,
+}
+
+fn map_portal_pointer_coords(stream: &PortalStreamInfo, ev: PointerMove) -> MappedPortalPointer {
+    let target_space = stream.pixel_size.or(stream.logical_size);
+    let has_norm = ev.normalized_x > 0 || ev.normalized_y > 0 || (ev.x == 0 && ev.y == 0);
+
+    let (stream_x, stream_y) = if let Some((sw, sh)) = target_space {
+        if sw > 1 && sh > 1 && has_norm {
+            let x = (f64::from(ev.normalized_x) / 65535.0) * f64::from(sw.saturating_sub(1));
+            let y = (f64::from(ev.normalized_y) / 65535.0) * f64::from(sh.saturating_sub(1));
+            (x, y)
+        } else {
+            (
+                f64::from(ev.x.max(0)).min(f64::from(sw.saturating_sub(1))),
+                f64::from(ev.y.max(0)).min(f64::from(sh.saturating_sub(1))),
+            )
+        }
+    } else {
+        (f64::from(ev.x.max(0)), f64::from(ev.y.max(0)))
+    };
+
+    let (scale_x, scale_y) = match (stream.pixel_size, stream.logical_size) {
+        (Some((pw, ph)), Some((lw, lh))) if lw > 0 && lh > 0 => (
+            (f64::from(pw) / f64::from(lw)).max(0.25),
+            (f64::from(ph) / f64::from(lh)).max(0.25),
+        ),
+        _ => (1.0, 1.0),
+    };
+
+    MappedPortalPointer {
+        stream_x,
+        stream_y,
+        logical_x: stream_x / scale_x,
+        logical_y: stream_y / scale_y,
+        scale_x,
+        scale_y,
+        logical_bounds: stream.logical_size,
     }
 }
 
@@ -645,6 +790,7 @@ fn parse_portal_streams(results: &HashMap<String, OwnedValue>) -> Vec<PortalStre
             PortalStreamInfo {
                 node_id,
                 logical_size,
+                pixel_size: None,
                 display: DisplayInfo {
                     id: idx as u32,
                     name: format!("Portal-PipeWire-{node_id}"),
@@ -751,5 +897,43 @@ mod tests {
         assert_eq!(parsed[0].logical_size, Some((1920, 1080)));
         assert_eq!(parsed[0].display.x, 100);
         assert_eq!(parsed[0].display.y, 50);
+    }
+
+    #[test]
+    fn maps_hidpi_fractional_scale_pointer_across_full_right_and_bottom_edges() {
+        // Simulate Ubuntu 26.04 GNOME 50 on a 2560x1440 monitor at 125% fractional scaling:
+        // Portal reports logical_size = 2048x1152, PipeWire delivers 2560x1440 pixels.
+        let stream = PortalStreamInfo {
+            node_id: 99,
+            logical_size: Some((2048, 1152)),
+            pixel_size: Some((2560, 1440)),
+            display: DisplayInfo {
+                id: 0,
+                name: "Portal-PipeWire-99".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_millifactor: 1250,
+                refresh_mhz: 60000,
+                is_primary: true,
+            },
+        };
+        let bottom_right = PointerMove {
+            display_id: 0,
+            x: 2559,
+            y: 1439,
+            normalized_x: 65535,
+            normalized_y: 65535,
+        };
+        let mapped = map_portal_pointer_coords(&stream, bottom_right);
+        assert!((mapped.stream_x - 2559.0).abs() < 0.01);
+        assert!((mapped.stream_y - 1439.0).abs() < 0.01);
+        assert!((mapped.scale_x - 1.25).abs() < 1e-6);
+        assert!((mapped.scale_y - 1.25).abs() < 1e-6);
+        // After Mutter divides stream coords by scale (1.25), logical coords reach the full
+        // 2048x1152 bottom-right corner instead of stopping at 80%!
+        assert!((mapped.logical_x - 2047.2).abs() < 0.1);
+        assert!((mapped.logical_y - 1151.2).abs() < 0.1);
     }
 }

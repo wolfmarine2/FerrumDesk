@@ -83,6 +83,8 @@ impl DesktopBackend for WaylandPortalBackend {
 
     fn capture_frame(&mut self, _display_id: Option<u32>) -> Result<Option<CapturedFrame>> {
         if let Some(frame) = self.receiver.take_latest_frame() {
+            self.portal
+                .update_stream_pixel_size(frame.display_id, frame.width, frame.height);
             self.last_frame = Some(frame.clone());
             return Ok(Some(frame));
         }
