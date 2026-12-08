@@ -200,7 +200,12 @@ pub fn discover_session(args: &CliArgs) -> SessionContext {
         display_server,
     );
 
-    let has_libpipewire = probe_libpipewire();
+    let (has_libpipewire, libpipewire_err) = probe_libpipewire();
+    if display_server == DisplayServerKind::Wayland {
+        if let Some(err) = libpipewire_err {
+            notes.push(format!("libpipewire-0.3.so.0 unavailable: {err}"));
+        }
+    }
     let has_drm_device = probe_drm_device();
     let has_uinput_write = probe_uinput_writable();
     let has_xvfb = find_in_path("Xvfb").is_some();
@@ -470,8 +475,11 @@ pub(crate) fn classify_desktop_environment(
     }
 }
 
-fn probe_libpipewire() -> bool {
-    unsafe { libloading::Library::new("libpipewire-0.3.so.0").is_ok() }
+fn probe_libpipewire() -> (bool, Option<String>) {
+    match unsafe { libloading::Library::new("libpipewire-0.3.so.0") } {
+        Ok(_) => (true, None),
+        Err(e) => (false, Some(e.to_string())),
+    }
 }
 
 fn probe_drm_device() -> bool {

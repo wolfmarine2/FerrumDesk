@@ -8,7 +8,7 @@ use fdp_protocol::{
 };
 
 use crate::backend::clipboard_cli::{read_clipboard_via_cli, write_clipboard_via_cli};
-use crate::backend::wayland_portal::pipewire::PipeWireReceiver;
+use crate::backend::wayland_portal::pipewire::{PipeWireApi, PipeWireReceiver};
 use crate::backend::wayland_portal::portal::PortalSession;
 use crate::backend::{CapturedFrame, DesktopBackend};
 use crate::session::SessionContext;
@@ -27,12 +27,22 @@ pub struct WaylandPortalBackend {
 
 impl WaylandPortalBackend {
     pub fn connect(_ctx: &SessionContext) -> Result<Self> {
+        // Pre-load PipeWire BEFORE triggering the interactive XDG Desktop Portal dialog so
+        // static-musl builds or hosts missing `libpipewire-0.3.so.0` fail immediately with
+        // a clear actionable message instead of prompting the user first.
+        let pw_api = PipeWireApi::load()?;
         let (portal, pw_fd) = PortalSession::open()?;
         let primary = portal
             .streams
             .first()
             .context("Portal session did not expose any monitor stream")?;
-        let receiver = PipeWireReceiver::connect(pw_fd, primary.node_id, primary.display.id, 60)?;
+        let receiver = PipeWireReceiver::connect_with_api(
+            pw_api,
+            pw_fd,
+            primary.node_id,
+            primary.display.id,
+            60,
+        )?;
 
         Ok(Self {
             portal,

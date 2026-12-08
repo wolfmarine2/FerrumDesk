@@ -14,7 +14,9 @@ use anyhow::{bail, Context, Result};
 use fdp_protocol::{DisplayInfo, KeyEvent, MouseButton, PointerButton, PointerMove, PointerScroll};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+use zbus::blocking::proxy::Builder as ProxyBuilder;
 use zbus::blocking::{Connection, Proxy};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
@@ -22,6 +24,8 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const IFACE_REMOTE_DESKTOP: &str = "org.freedesktop.portal.RemoteDesktop";
 const IFACE_SCREEN_CAST: &str = "org.freedesktop.portal.ScreenCast";
 const IFACE_REQUEST: &str = "org.freedesktop.portal.Request";
+const IFACE_SESSION: &str = "org.freedesktop.portal.Session";
+const IFACE_DBUS_PEER: &str = "org.freedesktop.DBus.Peer";
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -34,6 +38,9 @@ struct PortalRestoreState {
 pub struct PortalStreamInfo {
     pub node_id: u32,
     pub display: DisplayInfo,
+    /// Logical coordinate size reported by the Portal (`props["size"]`), used to map
+    /// `NotifyPointerMotionAbsolute` accurately under GNOME HiDPI / fractional scaling.
+    pub logical_size: Option<(u32, u32)>,
 }
 
 /// Active XDG Desktop Portal RemoteDesktop + ScreenCast session.
@@ -51,11 +58,48 @@ impl PortalSession {
         let conn = Connection::session()
             .context("failed to connect to D-Bus session bus (required for XDG Desktop Portal)")?;
 
-        let rd_proxy = Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP)?;
-        let sc_proxy = Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_SCREEN_CAST)?;
+        // Ensure `org.freedesktop.portal.Desktop` is D-Bus-activated and has a live unique owner
+        // BEFORE subscribing to `org.freedesktop.portal.Request::Response` signals (avoids a
+        // zbus NameOwnerChanged vs Response race on freshly started sessions).
+        if let Ok(peer_proxy) =
+            build_uncached_proxy(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_DBUS_PEER)
+        {
+            let _: std::result::Result<(), _> = peer_proxy.call("Ping", &());
+        }
 
+        let rd_proxy = build_uncached_proxy(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP)?;
+        let sc_proxy = build_uncached_proxy(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_SCREEN_CAST)?;
+
+        match Self::open_combined_remote_desktop(conn.clone(), rd_proxy.clone(), sc_proxy.clone()) {
+            Ok(session) => Ok(session),
+            Err(rd_err) => {
+                // If the desktop's portal lacks `RemoteDesktop` entirely (UnknownInterface /
+                // UnknownMethod), fall back cleanly to view-only `ScreenCast` so live capture
+                // still succeeds instead of failing completely.
+                let err_text = format!("{rd_err:#}");
+                let missing_rd_iface = err_text.contains("UnknownInterface")
+                    || err_text.contains("UnknownMethod")
+                    || err_text.contains("No such interface");
+                if missing_rd_iface {
+                    warn!(
+                        "Portal RemoteDesktop interface unavailable ({err_text}); \
+                         falling back to view-only ScreenCast portal"
+                    );
+                    Self::open_screencast_only(conn, rd_proxy, sc_proxy)
+                } else {
+                    Err(rd_err)
+                }
+            }
+        }
+    }
+
+    fn open_combined_remote_desktop(
+        conn: Connection,
+        rd_proxy: Proxy<'static>,
+        sc_proxy: Proxy<'static>,
+    ) -> Result<(Self, OwnedFd)> {
         let pid = std::process::id();
-        let saved_token = load_restore_token();
+        let mut saved_token = load_restore_token();
 
         // 1. CreateSession
         let session_token = format!("ferrumd_sess_{pid}_{}", next_id());
@@ -72,36 +116,76 @@ impl PortalSession {
             session_handle.as_str()
         );
 
-        // 2. SelectDevices (keyboard = 1, pointer = 2, persist_mode = 2)
-        let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        dev_opts.insert("types", Value::from(1u32 | 2u32));
-        dev_opts.insert("persist_mode", Value::from(2u32));
-        if let Some(ref tok) = saved_token {
-            dev_opts.insert("restore_token", Value::from(tok.as_str()));
-        }
-        let has_input = match call_portal_request(
-            &conn,
-            &rd_proxy,
-            "SelectDevices",
-            Some(&session_handle),
-            dev_opts,
-        ) {
+        // 2. SelectDevices (keyboard = 1, pointer = 2, persist_mode = 2).
+        //    If a previously saved restore_token is rejected as stale, clear it and retry
+        //    immediately so we don't disable input or fail needlessly!
+        let try_select_devices = |with_persist: bool, tok: Option<&str>| {
+            let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
+            dev_opts.insert("types", Value::from(1u32 | 2u32));
+            if with_persist {
+                dev_opts.insert("persist_mode", Value::from(2u32));
+                if let Some(t) = tok {
+                    dev_opts.insert("restore_token", Value::from(t));
+                }
+            }
+            call_portal_request(
+                &conn,
+                &rd_proxy,
+                "SelectDevices",
+                Some(&session_handle),
+                dev_opts,
+            )
+        };
+
+        let has_input = match try_select_devices(true, saved_token.as_deref()) {
             Ok(_) => true,
-            Err(e) => {
-                warn!("Portal RemoteDesktop.SelectDevices failed (input disabled): {e:#}");
-                false
+            Err(first_err) => {
+                if saved_token.is_some() {
+                    warn!(
+                        "Portal SelectDevices failed with saved restore_token ({first_err:#}); \
+                         clearing stale token and retrying"
+                    );
+                    clear_restore_token();
+                    saved_token = None;
+                    match try_select_devices(true, None) {
+                        Ok(_) => true,
+                        Err(second_err) => {
+                            warn!(
+                                "Portal SelectDevices failed with persist_mode ({second_err:#}); \
+                                 retrying without persist_mode"
+                            );
+                            try_select_devices(false, None).is_ok()
+                        }
+                    }
+                } else {
+                    warn!(
+                        "Portal SelectDevices failed with persist_mode ({first_err:#}); \
+                         retrying without persist_mode"
+                    );
+                    match try_select_devices(false, None) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            warn!(
+                                "Portal RemoteDesktop.SelectDevices failed (input disabled): {e:#}"
+                            );
+                            false
+                        }
+                    }
+                }
             }
         };
 
-        // 3. SelectSources on ScreenCast (types = 1 MONITOR, cursor_mode = 2 embedded)
+        // 3. SelectSources on ScreenCast (types = 1 MONITOR)
         // NOTE: Per the XDG Desktop Portal specification, in a combined RemoteDesktop + ScreenCast
         // session, `persist_mode` and `restore_token` MUST ONLY be passed to
         // `RemoteDesktop.SelectDevices`, NOT `ScreenCast.SelectSources` (passing them here causes
         // `xdg-desktop-portal-gnome` on Ubuntu/Fedora to reject SelectSources!).
         let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
         src_opts.insert("types", Value::from(1u32));
-        src_opts.insert("multiple", Value::from(true));
-        src_opts.insert("cursor_mode", Value::from(2u32));
+        src_opts.insert("multiple", Value::from(false));
+        if let Some(cm) = choose_cursor_mode(&sc_proxy) {
+            src_opts.insert("cursor_mode", Value::from(cm));
+        }
         call_portal_request(
             &conn,
             &sc_proxy,
@@ -111,7 +195,16 @@ impl PortalSession {
         )
         .context("Portal ScreenCast.SelectSources failed")?;
 
-        // 4. Start session (prompts user once if no valid restore_token)
+        // 4. Start session (prompts user once on the remote Wayland desktop if no valid restore_token)
+        if saved_token.is_none() {
+            info!(
+                "Requesting Wayland XDG Desktop Portal authorization (up to 120s): \
+                 click 'Share' / 'Allow' on the remote desktop screen; once approved, \
+                 restore_token will be saved for unattended reconnects"
+            );
+        } else {
+            debug!("Restoring Wayland XDG Desktop Portal session using cached restore_token");
+        }
         let start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         let start_results = match call_portal_start(&conn, &rd_proxy, &session_handle, start_opts) {
             Ok(r) => r,
@@ -132,7 +225,8 @@ impl PortalSession {
 
         let streams = parse_portal_streams(&start_results);
         if streams.is_empty() {
-            bail!("Portal RemoteDesktop.Start returned zero screencast streams");
+            let keys: Vec<&str> = start_results.keys().map(String::as_str).collect();
+            bail!("Portal RemoteDesktop.Start returned zero screencast streams (keys={keys:?})");
         }
         info!(
             "XDG Desktop Portal session active: {} stream(s), input={}",
@@ -159,6 +253,61 @@ impl PortalSession {
         ))
     }
 
+    fn open_screencast_only(
+        conn: Connection,
+        rd_proxy: Proxy<'static>,
+        sc_proxy: Proxy<'static>,
+    ) -> Result<(Self, OwnedFd)> {
+        let pid = std::process::id();
+        let session_token = format!("ferrumd_sc_{pid}_{}", next_id());
+        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+        opts.insert("session_handle_token", Value::from(session_token.as_str()));
+        let results = call_portal_request(&conn, &sc_proxy, "CreateSession", None, opts)
+            .context("Portal ScreenCast.CreateSession failed")?;
+        let session_handle_str = extract_string(&results, "session_handle")
+            .context("Portal ScreenCast.CreateSession response missing session_handle")?;
+        let session_handle = OwnedObjectPath::try_from(session_handle_str)?;
+
+        let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        src_opts.insert("types", Value::from(1u32));
+        src_opts.insert("multiple", Value::from(false));
+        src_opts.insert("persist_mode", Value::from(2u32));
+        if let Some(cm) = choose_cursor_mode(&sc_proxy) {
+            src_opts.insert("cursor_mode", Value::from(cm));
+        }
+        call_portal_request(
+            &conn,
+            &sc_proxy,
+            "SelectSources",
+            Some(&session_handle),
+            src_opts,
+        )
+        .context("Portal ScreenCast.SelectSources failed")?;
+
+        let start_results = call_portal_start(&conn, &sc_proxy, &session_handle, HashMap::new())
+            .context("Portal ScreenCast.Start failed or was cancelled by user")?;
+        let streams = parse_portal_streams(&start_results);
+        if streams.is_empty() {
+            bail!("Portal ScreenCast.Start returned zero screencast streams");
+        }
+        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let zfd: ZOwnedFd = sc_proxy
+            .call("OpenPipeWireRemote", &(session_handle.as_ref(), empty_opts))
+            .context("Portal ScreenCast.OpenPipeWireRemote failed")?;
+        let owned_fd: OwnedFd = zfd.into();
+
+        Ok((
+            Self {
+                _conn: conn,
+                rd_proxy,
+                session_handle,
+                streams,
+                has_input: false,
+            },
+            owned_fd,
+        ))
+    }
+
     pub fn notify_pointer_move(&self, ev: PointerMove) -> Result<()> {
         if !self.has_input {
             return Ok(());
@@ -171,6 +320,26 @@ impl PortalSession {
         else {
             return Ok(());
         };
+        // Map into the Portal's logical stream coordinates when reported (critical on GNOME
+        // HiDPI / fractional scaling where PipeWire pixels != logical stream coordinates!).
+        let (target_x, target_y) = if let Some((lw, lh)) = stream.logical_size {
+            if lw > 1
+                && lh > 1
+                && (ev.normalized_x > 0 || ev.normalized_y > 0 || (ev.x == 0 && ev.y == 0))
+            {
+                let x = (f64::from(ev.normalized_x) / 65535.0) * f64::from(lw.saturating_sub(1));
+                let y = (f64::from(ev.normalized_y) / 65535.0) * f64::from(lh.saturating_sub(1));
+                (x, y)
+            } else {
+                (
+                    f64::from(ev.x.max(0)).min(f64::from(lw.saturating_sub(1))),
+                    f64::from(ev.y.max(0)).min(f64::from(lh.saturating_sub(1))),
+                )
+            }
+        } else {
+            (f64::from(ev.x.max(0)), f64::from(ev.y.max(0)))
+        };
+
         let opts: HashMap<&str, Value<'_>> = HashMap::new();
         let _: () = self.rd_proxy.call(
             "NotifyPointerMotionAbsolute",
@@ -178,8 +347,8 @@ impl PortalSession {
                 self.session_handle.as_ref(),
                 opts,
                 stream.node_id,
-                f64::from(ev.x.max(0)),
-                f64::from(ev.y.max(0)),
+                target_x,
+                target_y,
             ),
         )?;
         Ok(())
@@ -265,6 +434,19 @@ impl PortalSession {
     }
 }
 
+impl Drop for PortalSession {
+    fn drop(&mut self) {
+        if let Ok(sess_proxy) = build_uncached_proxy(
+            &self._conn,
+            PORTAL_DEST,
+            self.session_handle.as_str(),
+            IFACE_SESSION,
+        ) {
+            let _: std::result::Result<(), _> = sess_proxy.call("Close", &());
+        }
+    }
+}
+
 fn next_id() -> u64 {
     TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
@@ -281,6 +463,39 @@ fn predicted_request_path(conn: &Connection, handle_token: &str) -> Result<Strin
     ))
 }
 
+fn build_uncached_proxy(
+    conn: &Connection,
+    dest: &'static str,
+    path: &str,
+    iface: &'static str,
+) -> Result<Proxy<'static>> {
+    let owned_path = OwnedObjectPath::try_from(path.to_string())?;
+    let proxy: Proxy<'static> = ProxyBuilder::<Proxy<'static>>::new(conn)
+        .destination(dest)?
+        .path(owned_path)?
+        .interface(iface)?
+        .cache_properties(CacheProperties::No)
+        .build()?;
+    Ok(proxy)
+}
+
+fn choose_cursor_mode(sc_proxy: &Proxy<'_>) -> Option<u32> {
+    match sc_proxy.get_property::<u32>("AvailableCursorModes") {
+        Ok(avail) => {
+            if (avail & 2) != 0 {
+                Some(2) // Embedded cursor inside video frames
+            } else if (avail & 4) != 0 {
+                Some(4) // Metadata cursor
+            } else if (avail & 1) != 0 {
+                Some(1) // Hidden
+            } else {
+                None
+            }
+        }
+        Err(_) => Some(2), // Fallback default: Embedded
+    }
+}
+
 fn call_portal_request(
     conn: &Connection,
     proxy: &Proxy<'_>,
@@ -292,15 +507,21 @@ fn call_portal_request(
     options.insert("handle_token", Value::from(token.clone()));
 
     let req_path = predicted_request_path(conn, &token)?;
-    let req_proxy = Proxy::new(conn, PORTAL_DEST, req_path.as_str(), IFACE_REQUEST)?;
+    let req_proxy = build_uncached_proxy(conn, PORTAL_DEST, &req_path, IFACE_REQUEST)?;
     let signals = req_proxy.receive_signal("Response")?;
 
-    let _returned_path: OwnedObjectPath = match session_handle {
+    let returned_path: OwnedObjectPath = match session_handle {
         Some(sh) => proxy.call(method, &(sh.as_ref(), options))?,
         None => proxy.call(method, &(options,))?,
     };
+    if returned_path.as_str() != req_path {
+        warn!(
+            "Portal {method} returned unexpected request path {} (expected {req_path})",
+            returned_path.as_str()
+        );
+    }
 
-    wait_portal_response(signals, method, Duration::from_secs(15))
+    wait_portal_response(signals, method, Duration::from_secs(20))
 }
 
 fn call_portal_start(
@@ -313,14 +534,20 @@ fn call_portal_start(
     options.insert("handle_token", Value::from(token.clone()));
 
     let req_path = predicted_request_path(conn, &token)?;
-    let req_proxy = Proxy::new(conn, PORTAL_DEST, req_path.as_str(), IFACE_REQUEST)?;
+    let req_proxy = build_uncached_proxy(conn, PORTAL_DEST, &req_path, IFACE_REQUEST)?;
     let signals = req_proxy.receive_signal("Response")?;
 
     let parent_window = "";
-    let _returned_path: OwnedObjectPath =
+    let returned_path: OwnedObjectPath =
         proxy.call("Start", &(session_handle.as_ref(), parent_window, options))?;
+    if returned_path.as_str() != req_path {
+        warn!(
+            "Portal Start returned unexpected request path {} (expected {req_path})",
+            returned_path.as_str()
+        );
+    }
 
-    wait_portal_response(signals, "Start", Duration::from_secs(60))
+    wait_portal_response(signals, "Start", Duration::from_secs(120))
 }
 
 fn wait_portal_response(
@@ -372,31 +599,52 @@ fn extract_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String
         })
 }
 
+fn extract_i32_pair(val: &OwnedValue) -> Option<(i32, i32)> {
+    <(i32, i32)>::try_from(val.clone()).ok().or_else(|| {
+        <(u32, u32)>::try_from(val.clone())
+            .ok()
+            .map(|(a, b)| (a as i32, b as i32))
+    })
+}
+
 fn parse_portal_streams(results: &HashMap<String, OwnedValue>) -> Vec<PortalStreamInfo> {
     let Some(streams_val) = results.get("streams") else {
         return Vec::new();
     };
-    let Ok(raw_streams) = Vec::<(u32, HashMap<String, OwnedValue>)>::try_from(streams_val.clone())
-    else {
-        return Vec::new();
+    let raw_streams = match Vec::<(u32, HashMap<String, OwnedValue>)>::try_from(streams_val.clone())
+    {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("failed to decode Portal streams variant ({e}): {streams_val:?}");
+            return Vec::new();
+        }
     };
 
     raw_streams
         .into_iter()
         .enumerate()
         .map(|(idx, (node_id, props))| {
-            let (width, height) = props
+            let logical_size = props
                 .get("size")
-                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok())
-                .map(|(w, h)| (w.max(1) as u16, h.max(1) as u16))
+                .and_then(extract_i32_pair)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(w, h)| (w as u32, h as u32));
+            let (width, height) = logical_size
+                .map(|(w, h)| {
+                    (
+                        w.clamp(1, u32::from(u16::MAX)) as u16,
+                        h.clamp(1, u32::from(u16::MAX)) as u16,
+                    )
+                })
                 .unwrap_or((1920, 1080));
             let (x, y) = props
                 .get("position")
-                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok())
+                .and_then(extract_i32_pair)
                 .unwrap_or((0, 0));
 
             PortalStreamInfo {
                 node_id,
+                logical_size,
                 display: DisplayInfo {
                     id: idx as u32,
                     name: format!("Portal-PipeWire-{node_id}"),
@@ -468,7 +716,40 @@ mod tests {
         let parsed = parse_portal_streams(&results);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].node_id, 42);
+        assert_eq!(parsed[0].logical_size, Some((2560, 1440)));
         assert_eq!(parsed[0].display.width, 2560);
         assert_eq!(parsed[0].display.height, 1440);
+    }
+
+    #[test]
+    fn parses_portal_streams_from_real_dbus_wire_bytes() {
+        use zbus::zvariant::{serialized::Context, to_bytes, LE};
+
+        let mut stream_props: HashMap<&str, Value<'_>> = HashMap::new();
+        stream_props.insert("size", Value::from((1920i32, 1080i32)));
+        stream_props.insert("position", Value::from((100i32, 50i32)));
+        stream_props.insert("source_type", Value::from(1u32));
+
+        let streams: Vec<(u32, HashMap<&str, Value<'_>>)> = vec![(77u32, stream_props)];
+        let mut body_map: HashMap<&str, Value<'_>> = HashMap::new();
+        body_map.insert("streams", Value::from(streams));
+        body_map.insert("restore_token", Value::from("tok-abc-123"));
+
+        let ctxt = Context::new_dbus(LE, 0);
+        let encoded = to_bytes(ctxt, &(0u32, body_map)).expect("encode D-Bus Response");
+        let (code, decoded): (u32, HashMap<String, OwnedValue>) =
+            encoded.deserialize().expect("decode D-Bus Response").0;
+        assert_eq!(code, 0);
+        assert_eq!(
+            extract_string(&decoded, "restore_token").as_deref(),
+            Some("tok-abc-123")
+        );
+
+        let parsed = parse_portal_streams(&decoded);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].node_id, 77);
+        assert_eq!(parsed[0].logical_size, Some((1920, 1080)));
+        assert_eq!(parsed[0].display.x, 100);
+        assert_eq!(parsed[0].display.y, 50);
     }
 }

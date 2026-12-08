@@ -149,9 +149,6 @@ pub fn ordered_backend_candidates(
             if ctx.has_drm_device {
                 chain.push(BackendKind::DrmKms);
             }
-            if fallback_virtual && ctx.has_xvfb {
-                chain.push(BackendKind::Virtual);
-            }
         }
         DisplayServerKind::Wayland => {
             if ctx.uid == 0 && ctx.has_drm_device {
@@ -174,9 +171,6 @@ pub fn ordered_backend_candidates(
             if ctx.uid != 0 && ctx.has_drm_device {
                 chain.push(BackendKind::DrmKms);
             }
-            if fallback_virtual && ctx.has_xvfb {
-                chain.push(BackendKind::Virtual);
-            }
         }
         DisplayServerKind::Headless => {
             if fallback_virtual && ctx.has_xvfb {
@@ -192,15 +186,23 @@ pub fn ordered_backend_candidates(
 }
 
 /// Attempt each backend in priority order until one initializes cleanly.
-pub fn open_best_backend(ctx: &SessionContext, args: &CliArgs) -> Result<Box<dyn DesktopBackend>> {
+/// Returns the initialized backend along with any skipped/failed higher-priority backend errors
+/// so the FDP server can surface transparent diagnostics to the client (even over TCP).
+pub fn open_best_backend(
+    ctx: &SessionContext,
+    args: &CliArgs,
+) -> Result<(Box<dyn DesktopBackend>, Vec<String>)> {
     ctx.apply_to_process_env();
     let chain = ordered_backend_candidates(ctx, args.effective_backend(), args.fallback_virtual);
     if chain.is_empty() {
         bail!(
-            "no compatible Linux desktop backend available (display_server={}, desktop_env={}, xvfb={}, drm={}). \
-             Install Xvfb for headless virtual sessions or specify --display / --wayland-display.",
+            "no compatible Linux desktop backend available (display_server={}, desktop_env={}, dbus={}, libpipewire={}, xvfb={}, drm={}). \
+             For an active GNOME/KDE Wayland desktop, run ferrumd as the logged-in desktop user with D-Bus session access; \
+             for a separate virtual desktop, pass --virtual-session.",
             ctx.display_server,
             ctx.desktop_env,
+            ctx.dbus_session_bus_address.is_some(),
+            ctx.has_libpipewire,
             ctx.has_xvfb,
             ctx.has_drm_device
         );
@@ -231,7 +233,7 @@ pub fn open_best_backend(ctx: &SessionContext, args: &CliArgs) -> Result<Box<dyn
         match attempt {
             Ok(backend) => {
                 info!("initialized desktop backend '{}'", backend.name());
-                return Ok(backend);
+                return Ok((backend, errors));
             }
             Err(err) => {
                 warn!("backend '{}' unavailable: {err:#}", kind.as_str());
@@ -240,8 +242,84 @@ pub fn open_best_backend(ctx: &SessionContext, args: &CliArgs) -> Result<Box<dyn
         }
     }
 
+    let hint = match ctx.display_server {
+        DisplayServerKind::Wayland => {
+            "\n\n提示 (Ubuntu / GNOME / KDE Wayland 当前桌面捕获)：\n\
+             1) 确保使用 GNU 版 `ferrumd-linux-x86_64`（不要使用 `-musl` 静态版，musl 无法动态加载 libpipewire-0.3.so.0）；\n\
+             2) 以当前桌面登录用户运行 ferrumd，确保桌面未锁屏，且已安装 `libpipewire-0.3-0` 与 `xdg-desktop-portal-gnome`；\n\
+             3) 首次连接时请在 Ubuntu 屏幕点击「共享 / 允许」授权（记住后后续连接将免弹窗）；\n\
+             4) 如需单独启动虚拟桌面而非当前桌面，请显式传入 `--virtual-session`。"
+        }
+        DisplayServerKind::X11 => {
+            "\n\n提示 (X11 当前桌面捕获)：请确认 DISPLAY 与 XAUTHORITY 权限有效，或以桌面登录用户运行 ferrumd。"
+        }
+        DisplayServerKind::Headless => {
+            "\n\n提示 (无头服务器)：请安装 Xvfb 以启用虚拟桌面会话。"
+        }
+    };
+
     bail!(
-        "all desktop backends failed to initialize:\n  - {}",
+        "无法连接当前 {} ({}) 桌面，所有实时捕获后端均失败：\n  - {}{hint}",
+        ctx.desktop_env,
+        ctx.display_server,
         errors.join("\n  - ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::DesktopEnvironment;
+
+    fn sample_ctx(
+        display_server: DisplayServerKind,
+        desktop_env: DesktopEnvironment,
+    ) -> SessionContext {
+        SessionContext {
+            uid: 1000,
+            hostname: "test-host".into(),
+            os_pretty_name: "Ubuntu 26.04 LTS".into(),
+            display_server,
+            desktop_env,
+            raw_xdg_current_desktop: Some("ubuntu:GNOME".into()),
+            raw_xdg_session_type: None,
+            display: Some(":0".into()),
+            xauthority: None,
+            wayland_display: (display_server == DisplayServerKind::Wayland)
+                .then(|| "wayland-0".into()),
+            xdg_runtime_dir: None,
+            dbus_session_bus_address: Some("unix:path=/run/user/1000/bus".into()),
+            has_pipewire_socket: true,
+            has_libpipewire: true,
+            has_drm_device: true,
+            has_uinput_write: false,
+            has_xvfb: true,
+            discovery_notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn active_wayland_desktop_never_silently_falls_back_to_virtual_xvfb() {
+        let ctx = sample_ctx(DisplayServerKind::Wayland, DesktopEnvironment::Gnome);
+        let chain = ordered_backend_candidates(&ctx, BackendChoice::Auto, true);
+        assert_eq!(chain.first(), Some(&BackendKind::WaylandPortal));
+        assert!(
+            !chain.contains(&BackendKind::Virtual),
+            "active Wayland desktop must not silently fall back to virtual-xvfb: {chain:?}"
+        );
+    }
+
+    #[test]
+    fn headless_host_falls_back_to_virtual_xvfb() {
+        let ctx = sample_ctx(DisplayServerKind::Headless, DesktopEnvironment::Headless);
+        let chain = ordered_backend_candidates(&ctx, BackendChoice::Auto, true);
+        assert_eq!(chain.first(), Some(&BackendKind::Virtual));
+    }
+
+    #[test]
+    fn explicit_virtual_choice_still_selects_virtual() {
+        let ctx = sample_ctx(DisplayServerKind::Wayland, DesktopEnvironment::Gnome);
+        let chain = ordered_backend_candidates(&ctx, BackendChoice::Virtual, true);
+        assert_eq!(chain, vec![BackendKind::Virtual]);
+    }
 }

@@ -85,7 +85,12 @@ where
     //    Opening the backend directly on this thread guarantees Linux PR_SET_PDEATHSIG on
     //    child processes (such as Xvfb / virtual WMs) remains bound to the full session
     //    lifetime rather than an ephemeral Tokio blocking-pool thread!
-    type InitPayload = Result<(String, Capabilities, Vec<fdp_protocol::DisplayInfo>)>;
+    type InitPayload = Result<(
+        String,
+        Capabilities,
+        Vec<fdp_protocol::DisplayInfo>,
+        Vec<String>,
+    )>;
     type StartPayload = (HybridEncoderConfig, Capabilities, bool, u16);
 
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<InitPayload>();
@@ -107,8 +112,8 @@ where
     let worker_handle = std::thread::Builder::new()
         .name("ferrumd-backend".into())
         .spawn(move || {
-            let mut backend = match open_best_backend(&ctx_worker, &args_worker) {
-                Ok(b) => b,
+            let (mut backend, fallback_notes) = match open_best_backend(&ctx_worker, &args_worker) {
+                Ok(pair) => pair,
                 Err(e) => {
                     let _ = init_tx.send(Err(e));
                     return;
@@ -139,7 +144,12 @@ where
             let backend_name = backend.name().to_string();
             let backend_caps = backend.capabilities();
             if init_tx
-                .send(Ok((backend_name.clone(), backend_caps, displays)))
+                .send(Ok((
+                    backend_name.clone(),
+                    backend_caps,
+                    displays,
+                    fallback_notes,
+                )))
                 .is_err()
             {
                 return;
@@ -358,9 +368,31 @@ where
             debug!("backend capture/input worker exited cleanly");
         })?;
 
-    let (backend_name, backend_caps, displays) = init_rx
-        .await
-        .context("backend initialization thread exited unexpectedly")??;
+    let (backend_name, backend_caps, displays, fallback_notes) = match init_rx.await {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(e)) => {
+            let notice = ErrorNotice {
+                code: 500,
+                fatal: true,
+                message: format!("{e:#}"),
+            };
+            let _ = write_message(&mut writer, &FdpMessage::ErrorNotice(notice)).await;
+            let _ = tokio::io::AsyncWriteExt::flush(&mut writer).await;
+            let _ = tokio::task::spawn_blocking(move || worker_handle.join()).await;
+            return Err(e);
+        }
+        Err(_) => {
+            let notice = ErrorNotice {
+                code: 500,
+                fatal: true,
+                message: "backend initialization thread exited unexpectedly".into(),
+            };
+            let _ = write_message(&mut writer, &FdpMessage::ErrorNotice(notice)).await;
+            let _ = tokio::io::AsyncWriteExt::flush(&mut writer).await;
+            let _ = tokio::task::spawn_blocking(move || worker_handle.join()).await;
+            bail!("backend initialization thread exited unexpectedly");
+        }
+    };
 
     let server_codecs = CodecId::default_pure_rust();
     let negotiated_codecs: Vec<CodecId> = server_codecs
@@ -453,6 +485,18 @@ where
     }
 
     // 4. Signal the dedicated backend thread to begin streaming frames
+    if !fallback_notes.is_empty() {
+        let notice = ErrorNotice {
+            code: 100,
+            fatal: false,
+            message: format!(
+                "已切换到可用后端；此前尝试的后端回退原因:\n  - {}",
+                fallback_notes.join("\n  - ")
+            ),
+        };
+        let _ = write_message(&mut writer, &FdpMessage::ErrorNotice(notice)).await;
+    }
+
     let use_ack_pacing = negotiated_caps.contains(Capabilities::FRAME_ACK_PACING);
     let encoder_config = HybridEncoderConfig {
         tile_size,

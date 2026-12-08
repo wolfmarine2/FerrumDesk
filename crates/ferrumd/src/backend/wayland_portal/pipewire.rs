@@ -134,7 +134,7 @@ type FnPwStreamUpdateParams =
 type FnPwStreamDequeueBuffer = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
 type FnPwStreamQueueBuffer = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 
-struct PipeWireApi {
+pub(crate) struct PipeWireApi {
     _lib: Library,
     pw_init: FnPwInit,
     pw_thread_loop_new: FnPwThreadLoopNew,
@@ -160,10 +160,13 @@ struct PipeWireApi {
 }
 
 impl PipeWireApi {
-    fn load() -> Result<Self> {
+    pub(crate) fn load() -> Result<Self> {
         unsafe {
-            let lib = Library::new("libpipewire-0.3.so.0")
-                .context("failed to dlopen libpipewire-0.3.so.0")?;
+            let lib = Library::new("libpipewire-0.3.so.0").context(
+                "failed to dlopen libpipewire-0.3.so.0 \
+                 (Wayland GNOME/KDE capture requires the GNU binary `ferrumd-linux-x86_64`, \
+                 NOT the static `-musl` build, plus `libpipewire-0.3-0` installed on the host)",
+            )?;
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{
                     let s: Symbol<$ty> = lib
@@ -223,11 +226,27 @@ unsafe extern "C" fn on_state_changed(
     new: c_int,
     error: *const c_char,
 ) {
+    let state_name = |s: c_int| match s {
+        -1 => "error",
+        0 => "unconnected",
+        1 => "connecting",
+        2 => "paused",
+        3 => "streaming",
+        _ => "unknown",
+    };
     if !error.is_null() {
         let msg = std::ffi::CStr::from_ptr(error).to_string_lossy();
-        warn!("PipeWire stream state {old} -> {new}: {msg}");
+        warn!(
+            "PipeWire stream state {} ({old}) -> {} ({new}): {msg}",
+            state_name(old),
+            state_name(new)
+        );
     } else {
-        debug!("PipeWire stream state {old} -> {new}");
+        info!(
+            "PipeWire stream state {} ({old}) -> {} ({new})",
+            state_name(old),
+            state_name(new)
+        );
     }
 }
 
@@ -395,15 +414,15 @@ pub struct PipeWireReceiver {
 unsafe impl Send for PipeWireReceiver {}
 
 impl PipeWireReceiver {
-    /// Connect to a Portal-provided PipeWire remote file descriptor and attach to `node_id`.
-    pub fn connect(
+    /// Connect to a Portal-provided PipeWire remote file descriptor and attach to `node_id`
+    /// using an already-loaded `PipeWireApi` handle.
+    pub(crate) fn connect_with_api(
+        api: PipeWireApi,
         pipewire_fd: OwnedFd,
         node_id: u32,
         display_id: u32,
         max_fps: u32,
     ) -> Result<Self> {
-        let api = PipeWireApi::load()?;
-
         unsafe {
             (api.pw_init)(ptr::null_mut(), ptr::null_mut());
 

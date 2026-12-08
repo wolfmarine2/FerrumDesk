@@ -138,6 +138,12 @@ impl SessionContext {
         if let Some(ref dbus) = self.dbus_session_bus_address {
             std::env::set_var("DBUS_SESSION_BUS_ADDRESS", dbus);
         }
+        if let Some(ref raw_de) = self.raw_xdg_current_desktop {
+            std::env::set_var("XDG_CURRENT_DESKTOP", raw_de);
+        }
+        if let Some(ref raw_st) = self.raw_xdg_session_type {
+            std::env::set_var("XDG_SESSION_TYPE", raw_st);
+        }
     }
 }
 

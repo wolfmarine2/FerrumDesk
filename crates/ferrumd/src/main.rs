@@ -83,7 +83,10 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
                     break;
                 }
             };
-            if let Err(e) = serve_session(stream, ctx.clone(), args.clone()).await {
+            // Re-discover the live desktop environment per incoming connection so a long-running
+            // daemon always reflects recent GUI logins, unlocks, or Wayland/D-Bus restarts.
+            let fresh_ctx = discover_session(&args);
+            if let Err(e) = serve_session(stream, fresh_ctx, args.clone()).await {
                 warn!("FDP Unix session ended with error: {e:#}");
             }
             if args.once {
@@ -116,7 +119,10 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
             };
             let _ = stream.set_nodelay(true);
             info!("accepted FDP TCP connection from {peer}");
-            if let Err(e) = serve_session(stream, ctx.clone(), args.clone()).await {
+            // Re-discover the live desktop environment per incoming connection so a long-running
+            // daemon always reflects recent GUI logins, unlocks, or Wayland/D-Bus restarts.
+            let fresh_ctx = discover_session(&args);
+            if let Err(e) = serve_session(stream, fresh_ctx, args.clone()).await {
                 error!("FDP TCP session ({peer}) ended: {e:#}");
             }
             if args.once {

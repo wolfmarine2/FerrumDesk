@@ -215,6 +215,10 @@ fn push_prop_choice_int_flags(buf: &mut Vec<u8>, key: u32, mask: i32) {
     push_u32(buf, 0);
     push_u32(buf, 4);
     push_u32(buf, SPA_TYPE_INT);
+    // Per PipeWire `<spa/pod/vararg.h>`: `SPA_CHOICE_FLAGS(flags)` encodes 2 values:
+    // `(default = flags, allowed_flags = flags)`. Emitting only 1 element causes
+    // `spa_pod_filter_flags_value` to see n_vals < 2 and reject buffer negotiation!
+    buf.extend_from_slice(&mask.to_ne_bytes());
     buf.extend_from_slice(&mask.to_ne_bytes());
     let body_len = (buf.len() - body_start) as u32;
     buf[pod_len_pos..pod_len_pos + 4].copy_from_slice(&body_len.to_ne_bytes());
@@ -394,5 +398,38 @@ mod tests {
         assert_eq!(parsed.width, 1920);
         assert_eq!(parsed.height, 1080);
         assert_eq!(parsed.pixel_format, PixelFormat::Bgrx8888);
+    }
+
+    #[test]
+    fn spa_buffers_pod_encodes_two_element_choice_flags() {
+        let pod = build_video_buffers_param_pod();
+        assert_eq!(pod.as_ptr() as usize % 8, 0);
+        let bytes = pod.as_bytes();
+        let obj_size = read_u32(bytes, 0).unwrap() as usize;
+        assert_eq!(read_u32(bytes, 4), Some(SPA_TYPE_OBJECT));
+        assert_eq!(read_u32(bytes, 8), Some(SPA_TYPE_OBJECT_PARAM_BUFFERS));
+        assert_eq!(read_u32(bytes, 12), Some(SPA_PARAM_BUFFERS));
+
+        let mut pos = 16;
+        let end = 8 + obj_size;
+        let mut found_data_type = false;
+        while pos + 16 <= end {
+            let key = read_u32(bytes, pos).unwrap();
+            let val_size = read_u32(bytes, pos + 8).unwrap() as usize;
+            let val_type = read_u32(bytes, pos + 12).unwrap();
+            let val_start = pos + 16;
+            if key == SPA_PARAM_BUFFERS_DATA_TYPE {
+                assert_eq!(val_type, SPA_TYPE_CHOICE);
+                assert_eq!(read_u32(bytes, val_start), Some(SPA_CHOICE_FLAGS));
+                // 16-byte choice header + 2 * 4-byte i32 (default, flags) = 24 bytes
+                assert_eq!(val_size, 24);
+                let expected_mask = (1u32 << 1) | (1u32 << 2);
+                assert_eq!(read_u32(bytes, val_start + 16), Some(expected_mask));
+                assert_eq!(read_u32(bytes, val_start + 20), Some(expected_mask));
+                found_data_type = true;
+            }
+            pos = align8(val_start + val_size);
+        }
+        assert!(found_data_type, "SPA_PARAM_BUFFERS_DATA_TYPE missing");
     }
 }
