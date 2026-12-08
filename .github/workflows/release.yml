@@ -1,0 +1,314 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64 GNU (GLIBC 2.27)
+            rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.27
+            ferrumd_name: ferrumd-linux-x86_64
+            cli_name: fdp-cli-linux-x86_64
+            is_static: false
+            smoke_test: x86_64_gnu
+          - label: aarch64 GNU (GLIBC 2.27)
+            rust_target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.27
+            ferrumd_name: ferrumd-linux-aarch64
+            cli_name: fdp-cli-linux-aarch64
+            is_static: false
+            smoke_test: none
+          - label: x86_64 Static musl
+            rust_target: x86_64-unknown-linux-musl
+            zig_target: x86_64-unknown-linux-musl
+            ferrumd_name: ferrumd-linux-x86_64-musl
+            cli_name: ""
+            is_static: true
+            smoke_test: x86_64_musl
+          - label: aarch64 Static musl
+            rust_target: aarch64-unknown-linux-musl
+            zig_target: aarch64-unknown-linux-musl
+            ferrumd_name: ferrumd-linux-aarch64-musl
+            cli_name: ""
+            is_static: true
+            smoke_test: none
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.rust_target }}
+
+      - name: Install zig & cargo-zigbuild
+        run: |
+          python3 -m venv /tmp/zigvenv || (sudo apt-get update && sudo apt-get install -y python3-venv && python3 -m venv /tmp/zigvenv)
+          /tmp/zigvenv/bin/pip install --quiet ziglang cargo-zigbuild
+          ln -sf python-zig /tmp/zigvenv/bin/zig
+          echo "/tmp/zigvenv/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binaries
+        run: |
+          mkdir -p dist
+          if [ -n "${{ matrix.cli_name }}" ]; then
+            cargo zigbuild --workspace --release --target "${{ matrix.zig_target }}"
+            cp "target/${{ matrix.rust_target }}/release/ferrumd" "dist/${{ matrix.ferrumd_name }}"
+            cp "target/${{ matrix.rust_target }}/release/fdp-cli" "dist/${{ matrix.cli_name }}"
+          else
+            cargo zigbuild -p ferrumd --release --target "${{ matrix.zig_target }}"
+            cp "target/${{ matrix.rust_target }}/release/ferrumd" "dist/${{ matrix.ferrumd_name }}"
+          fi
+          chmod +x dist/*
+
+      - name: Verify linkage & portability
+        run: |
+          BIN="dist/${{ matrix.ferrumd_name }}"
+          ls -lh dist/
+          file "$BIN"
+          if [ "${{ matrix.is_static }}" = "true" ]; then
+            file "$BIN" | grep -qi "statically linked"
+          else
+            readelf -d "$BIN" | grep NEEDED
+            ! readelf -d "$BIN" | grep -iE 'libX11|libxcb|libdbus|libwayland|libpipewire|libdrm'
+            ! readelf --version-info "$BIN" | grep -oE 'GLIBC_2\.(2[89]|[3-9][0-9])'
+          fi
+
+      - name: Smoke test x86_64 binaries
+        if: matrix.smoke_test != 'none'
+        run: |
+          "dist/${{ matrix.ferrumd_name }}" --version
+          "dist/${{ matrix.ferrumd_name }}" --probe --json
+          if [ "${{ matrix.smoke_test }}" = "x86_64_gnu" ]; then
+            sudo apt-get update && sudo apt-get install -y xvfb
+            "dist/${{ matrix.cli_name }}" --version
+            "dist/${{ matrix.cli_name }}" \
+              --stdio "dist/${{ matrix.ferrumd_name }} --stdio --virtual-session --virtual-wm none" \
+              screenshot --out /tmp/smoke.png
+            file /tmp/smoke.png
+          fi
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rust_target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64 fdp-cli)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x86_64
+
+      - name: Build static-CRT fdp-cli.exe
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build -p fdp-client --bin fdp-cli --release
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/fdp-cli.exe dist/fdp-cli-windows-x86_64.exe
+          .\dist\fdp-cli-windows-x86_64.exe --version
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/fdp-cli-windows-x86_64.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (ARM64 fdp-cli)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-aarch64
+
+      - name: Build fdp-cli
+        run: |
+          cargo build -p fdp-client --bin fdp-cli --release
+          mkdir -p dist
+          cp target/release/fdp-cli dist/fdp-cli-macos-aarch64
+          chmod +x dist/fdp-cli-macos-aarch64
+          ./dist/fdp-cli-macos-aarch64 --version
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-aarch64
+          path: dist/fdp-cli-macos-aarch64
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & release notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          chmod +x dist/ferrumd-* dist/fdp-cli-linux-* dist/fdp-cli-macos-*
+          (
+            cd dist
+            sha256sum \
+              ferrumd-linux-x86_64 \
+              ferrumd-linux-aarch64 \
+              ferrumd-linux-x86_64-musl \
+              ferrumd-linux-aarch64-musl \
+              fdp-cli-linux-x86_64 \
+              fdp-cli-linux-aarch64 \
+              fdp-cli-windows-x86_64.exe \
+              fdp-cli-macos-aarch64 \
+              > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          version = tag.lstrip("v")
+          dist = Path("dist")
+
+          def fmt_size(name: str) -> str:
+              size = (dist / name).stat().st_size
+              if size >= 1024 * 1024:
+                  return f"{size / (1024 * 1024):.2f} MB"
+              return f"{size} B"
+
+          changelog_text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              changelog_text,
+              flags=re.M | re.S,
+          )
+          changelog_section = m.group(1).strip() if m else ""
+          changelog_section = re.sub(r"^### ", "#### ", changelog_section, flags=re.M)
+          checksums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+
+          notes = f"""## FerrumDesk {tag}
+
+          **FerrumDesk** is the pure-Rust Linux remote desktop server (`ferrumd`), wire protocol stack (**FDP v1**), and cross-platform client (`fdp-client` / `fdp-cli`), designed as the zero-install companion backend for **[FerrumTerm](https://github.com/wolfmarine2/ferrumterm)**.
+
+          **FerrumDesk** 是 **[FerrumTerm](https://github.com/wolfmarine2/ferrumterm)** 的配套 **100% 纯 Rust Linux 远程桌面服务端 (`ferrumd`)、自研桌面协议栈 (FDP v1) 与跨平台客户端 (`fdp-client` / `fdp-cli`)**。上传单个 `ferrumd` 二进制即可运行，零 `libX11` / `libxcb` / `libdbus` / `libwayland-client` / `libpipewire` / `libdrm` 编译期动态库依赖。
+
+          ---
+
+          ### Downloads / 下载说明
+
+          | Asset | Platform | Size | Description |
+          | :--- | :--- | :---: | :--- |
+          | **`ferrumd-linux-x86_64`** | Linux x86_64 (GLIBC ≥ 2.27) | {fmt_size("ferrumd-linux-x86_64")} | **Recommended**: Ubuntu 18.04+ / Debian 10+ / RHEL & Rocky 8+ / Kylin V10+ / Deepin / Fedora / Arch; supports runtime `dlopen` PipeWire (GNOME/KDE Wayland) |
+          | **`ferrumd-linux-aarch64`** | Linux ARM64 (GLIBC ≥ 2.27) | {fmt_size("ferrumd-linux-aarch64")} | **Recommended (ARM64)**: Raspberry Pi / AWS Graviton / Kylin & UOS ARM64 / Ubuntu & Debian ARM64; supports runtime `dlopen` PipeWire |
+          | **`ferrumd-linux-x86_64-musl`** | Linux x86_64 (Static musl) | {fmt_size("ferrumd-linux-x86_64-musl")} | **100% statically linked** (zero shared libs) for Alpine Linux, minimal containers, or legacy glibc hosts |
+          | **`ferrumd-linux-aarch64-musl`** | Linux ARM64 (Static musl) | {fmt_size("ferrumd-linux-aarch64-musl")} | **100% statically linked (ARM64)** for Alpine ARM64, minimal containers, or legacy glibc hosts |
+          | **`fdp-cli-linux-x86_64`** | Linux x86_64 (GLIBC ≥ 2.25) | {fmt_size("fdp-cli-linux-x86_64")} | Diagnostic, screenshot, and benchmark CLI |
+          | **`fdp-cli-linux-aarch64`** | Linux ARM64 (GLIBC ≥ 2.25) | {fmt_size("fdp-cli-linux-aarch64")} | Diagnostic, screenshot, and benchmark CLI (ARM64) |
+          | **`fdp-cli-windows-x86_64.exe`** | Windows x64 (Standalone) | {fmt_size("fdp-cli-windows-x86_64.exe")} | Windows 10/11 x64 standalone CLI (static CRT, no VC++ Redistributable required) |
+          | **`fdp-cli-macos-aarch64`** | macOS Apple Silicon | {fmt_size("fdp-cli-macos-aarch64")} | macOS ARM64 CLI |
+          | **`SHA256SUMS.txt`** | All | {fmt_size("SHA256SUMS.txt")} | SHA-256 checksums for all release binaries |
+
+          ---
+
+          ### What's Included / 版本变更
+
+          {changelog_section}
+
+          ---
+
+          ### Quick Start / 快速使用
+
+          ```bash
+          # Download ferrumd (Linux x86_64)
+          curl -fsSL https://github.com/wolfmarine2/FerrumDesk/releases/download/{tag}/ferrumd-linux-x86_64 -o /tmp/ferrumd
+          chmod +x /tmp/ferrumd
+
+          # Probe host desktop environment & recommended backend chain
+          /tmp/ferrumd --probe
+
+          # Run over SSH --stdio (recommended for FerrumTerm)
+          /tmp/ferrumd --stdio --self-cleanup
+
+          # Verify with fdp-cli over a headless virtual session
+          ./fdp-cli-linux-x86_64 --stdio "/tmp/ferrumd --stdio --virtual-session" screenshot --out desktop.png
+          ```
+
+          ---
+
+          ### Checksums (SHA-256)
+
+          ```text
+          {checksums}
+          ```
+          """
+          Path("release_notes.md").write_text(notes.strip() + "\n", encoding="utf-8")
+          PY
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG="--latest"
+          if [[ "$TAG_NAME" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "$TAG_NAME" \
+            $PRERELEASE_FLAG \
+            --title "FerrumDesk $TAG_NAME" \
+            --notes-file release_notes.md \
+            "dist/ferrumd-linux-x86_64#ferrumd-linux-x86_64 (Linux x86_64, GLIBC >= 2.27)" \
+            "dist/ferrumd-linux-aarch64#ferrumd-linux-aarch64 (Linux ARM64, GLIBC >= 2.27)" \
+            "dist/ferrumd-linux-x86_64-musl#ferrumd-linux-x86_64-musl (Linux x86_64, Static musl)" \
+            "dist/ferrumd-linux-aarch64-musl#ferrumd-linux-aarch64-musl (Linux ARM64, Static musl)" \
+            "dist/fdp-cli-linux-x86_64#fdp-cli-linux-x86_64 (Linux x86_64 CLI)" \
+            "dist/fdp-cli-linux-aarch64#fdp-cli-linux-aarch64 (Linux ARM64 CLI)" \
+            "dist/fdp-cli-windows-x86_64.exe#fdp-cli-windows-x86_64.exe (Windows x64 CLI)" \
+            "dist/fdp-cli-macos-aarch64#fdp-cli-macos-aarch64 (macOS ARM64 CLI)" \
+            "dist/SHA256SUMS.txt#SHA256SUMS.txt"

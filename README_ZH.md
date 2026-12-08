@@ -62,7 +62,9 @@ FerrumDesk/
 ├── deploy/
 │   ├── ferrumd.service           # systemd 用户级常驻服务配置
 │   └── ferrumd-ssh-bootstrap.sh  # SSH 一键上传并启动 /tmp/ferrumd --stdio 参考脚本
-└── .github/workflows/ci.yml      # GitHub Actions CI（检查、单元测试、Xvfb 实测、多架构 Release）
+└── .github/workflows/
+    ├── ci.yml            # GitHub Actions CI（检查、单元测试、Xvfb 实测、零依赖校验）
+    └── release.yml       # 打 v* 标签自动构建多架构 Release 二进制与 SHA256SUMS
 ```
 
 详细架构设计与协议规范请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/PROTOCOL.md](docs/PROTOCOL.md)。

@@ -59,7 +59,9 @@ FerrumDesk/
 ├── deploy/
 │   ├── ferrumd.service           # systemd user unit for persistent daemon mode
 │   └── ferrumd-ssh-bootstrap.sh  # Reference SSH upload + --stdio launch script
-└── .github/workflows/ci.yml
+└── .github/workflows/
+    ├── ci.yml            # CI checks, unit tests, Xvfb E2E & zero-dep verification
+    └── release.yml       # Automated multi-arch binary release on v* tags
 ```
 
 ---
