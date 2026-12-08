@@ -2,6 +2,19 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.2] - 2026-12-08
+
+### Fixed
+- **Active Physical Desktop Protection (No Silent `virtual-xvfb` Hijack)**:
+  - Prevented `ordered_backend_candidates` from silently falling back to a separate `virtual-xvfb` virtual desktop when an active physical Wayland or X11 desktop session is detected (automatic `virtual-xvfb` fallback now applies only to `Headless` servers, or when `--virtual-session` / `--backend virtual` is explicitly requested).
+  - Sent fatal `ErrorNotice` frames over FDP (and flushed the stream) before closing when all live desktop backends fail, plus non-fatal `ErrorNotice` fallback notes after handshake so TCP clients such as FerrumTerm display the exact backend diagnostic reason directly in the UI.
+- **Wayland GNOME 46–50 / KDE PipeWire & XDG Desktop Portal (`wayland-portal`)**:
+  - Fixed `SPA_CHOICE_Flags` binary POD encoding in `spa_pod.rs` to emit the PipeWire-required two-element `(default, flags)` payload, resolving `SPA_PARAM_Buffers` (`MemFd` / `MemPtr`) negotiation failures on GNOME Mutter.
+  - Pre-loaded `libpipewire-0.3.so.0` before triggering the interactive Portal authorization dialog so static `-musl` binaries or hosts missing `libpipewire-0.3-0` fail immediately with an actionable message.
+  - Pre-activated `org.freedesktop.portal.Desktop` via `org.freedesktop.DBus.Peer.Ping` before subscribing to `Request::Response`, disabled property caching on transient Request proxies, added stale `restore_token` cleanup + retry on `SelectDevices`, queried `AvailableCursorModes`, added pure `ScreenCast` view-only fallback, added explicit `Session.Close()` on drop, and mapped `NotifyPointerMotionAbsolute` into Portal logical coordinates for GNOME HiDPI / fractional scaling.
+- **Daemon Session Refresh**:
+  - Refreshed `discover_session` per incoming TCP / Unix connection so long-running `ferrumd --listen` daemons automatically pick up newly logged-in, unlocked, or restarted graphical sessions, and exported `XDG_CURRENT_DESKTOP` / `XDG_SESSION_TYPE` into process env.
+
 ## [0.1.1] - 2026-12-08
 
 ### Fixed
