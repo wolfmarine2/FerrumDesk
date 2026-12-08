@@ -2,6 +2,13 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.3] - 2026-12-08
+
+### Fixed
+- **Wayland GNOME HiDPI / Fractional Scaling Pointer Reach (`wayland-portal`)**:
+  - Tracked live negotiated PipeWire video pixel dimensions (`pixel_size`) alongside Portal `props["size"]` (`logical_size`) and targeted PipeWire stream pixel coordinates in `NotifyPointerMotionAbsolute`, fixing the right-side and bottom-edge unreachable cursor boundary caused by GNOME Mutter dividing incoming stream coordinates by the display scale factor (`scale-monitor-framebuffer` at 125% / 150% / 175% / 200%).
+  - Added automatic drift-free, flicker-free `NotifyPointerMotion` relative-delta extension whenever `xdg-desktop-portal`'s `check_position` rejects absolute coordinates beyond `logical_size` (`Invalid position`), ensuring 100% edge-to-edge cursor reach across all scaling factors.
+
 ## [0.1.2] - 2026-12-08
 
 ### Fixed
