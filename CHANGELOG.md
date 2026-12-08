@@ -2,6 +2,14 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.4] - 2026-12-08
+
+### Added & Improved
+- **High-Refresh FDP Streaming up to 165 FPS**:
+  - Raised the server-side FDP frame rate ceiling (`MAX_FPS`) from `120` to `165` FPS (covering 144 / 160 / 165 Hz displays) and updated `ferrumd --fps` default cap and `deploy/ferrumd.service` to `165` FPS (clients still negotiate down to their requested `preferred_fps`).
+  - Negotiated `SPA_FORMAT_VIDEO_MAX_FRAMERATE` (`0x20005`) alongside `SPA_FORMAT_VIDEO_FRAMERATE` up to `165` FPS in `wayland-portal` PipeWire streams, allowing GNOME Mutter / KDE KWin to deliver high-refresh frames above their default 60 FPS cap.
+  - Added `Condvar`-backed `wait_for_frame` wakeups for PipeWire, drift-free `next_frame_at` frame scheduling, and an adaptive in-flight `FrameAck` window (`3..=8` frames, scaling with target FPS) to eliminate phase aliasing and RTT starvation at 120–165 FPS.
+
 ## [0.1.3] - 2026-12-08
 
 ### Fixed
