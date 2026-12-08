@@ -229,6 +229,7 @@ jobs:
               flags=re.M | re.S,
           )
           changelog_section = m.group(1).strip() if m else ""
+          changelog_section = re.sub(r"^### ", "#### ", changelog_section, flags=re.M)
           checksums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").strip()
 
           notes = f"""## FerrumDesk {tag}
