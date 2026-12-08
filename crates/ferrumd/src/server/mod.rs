@@ -115,7 +115,10 @@ where
                 }
             };
 
-            if req_init_w >= 320 && req_init_h >= 240 {
+            if req_init_w >= 320
+                && req_init_h >= 240
+                && backend.capabilities().contains(Capabilities::VIRTUAL_DISPLAY)
+            {
                 let _ = backend.resize_display(ResizeRequest {
                     display_id: 0,
                     width: req_init_w,

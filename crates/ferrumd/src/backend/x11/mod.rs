@@ -2,7 +2,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod input;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use fdp_protocol::{
     Capabilities, DisplayInfo, KeyEvent, PointerButton, PointerMove, PointerScroll, ResizeRequest,
 };
@@ -26,12 +26,21 @@ pub struct X11Backend {
 }
 
 impl X11Backend {
-    pub fn connect(display_name: Option<&str>) -> Result<Self> {
+    pub fn connect_checked(display_name: Option<&str>, allow_xwayland: bool) -> Result<Self> {
         let (conn, screen_num) = RustConnection::connect(display_name)
             .with_context(|| format!("failed to connect to X11 display {:?}", display_name))?;
         let mut capturer = X11Capturer::init(&conn, screen_num)?;
-        let input = X11InputInjector::init(&conn, capturer.root)?;
         let cached_displays = capturer.query_displays(&conn)?;
+
+        if !allow_xwayland && capturer.is_xwayland(&conn, &cached_displays) {
+            capturer.cleanup(&conn);
+            bail!(
+                "X11 display {:?} is Xwayland (capturing Xwayland's root window produces a black screen on Wayland compositors); use wayland-portal, wayland-wlr, drm-kms, or --virtual-session instead",
+                display_name
+            );
+        }
+
+        let input = X11InputInjector::init(&conn, capturer.root)?;
 
         Ok(Self {
             conn,
@@ -40,6 +49,12 @@ impl X11Backend {
             clipboard: X11Clipboard::new(),
             cached_displays,
         })
+    }
+
+    pub fn paint_virtual_backdrop(&mut self, rgb_pixel: u32) {
+        if let Some(ref mut cap) = self.capturer {
+            cap.paint_solid_background(&self.conn, rgb_pixel);
+        }
     }
 }
 

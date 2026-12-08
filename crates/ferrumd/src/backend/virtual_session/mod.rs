@@ -23,18 +23,43 @@ use crate::backend::{CapturedFrame, CursorSnapshot, DesktopBackend};
 use crate::config::CliArgs;
 use crate::session::discover::find_in_path;
 
-/// Ordered fallback list of lightweight Linux DEs / WMs auto-detected for virtual sessions.
-const AUTO_VIRTUAL_WMS: &[(&str, &[&str])] = &[
-    ("openbox-session", &[]),
-    ("openbox", &[]),
-    ("fluxbox", &[]),
-    ("icewm-session", &[]),
-    ("xfwm4", &[]),
-    ("startxfce4", &[]),
-    ("mate-session", &[]),
-    ("startlxqt", &[]),
-    ("twm", &[]),
+/// Ordered fallback list of Linux DEs / WMs auto-detected for virtual sessions.
+/// Full desktop sessions (with panel + wallpaper) come FIRST; bare WMs come second and also
+/// receive a visible backdrop + starter terminal so the user never lands on a blank black screen!
+/// Tuple: `(binary, args, is_full_de)`
+const AUTO_VIRTUAL_WMS: &[(&str, &[&str], bool)] = &[
+    ("startxfce4", &[], true),
+    ("mate-session", &[], true),
+    ("cinnamon-session", &[], true),
+    ("startlxqt", &[], true),
+    ("startlxde", &[], true),
+    ("lxsession", &[], true),
+    ("icewm-session", &[], true),
+    ("openbox-session", &[], false),
+    ("fluxbox", &[], false),
+    ("openbox", &[], false),
+    ("xfwm4", &[], false),
+    ("metacity", &[], false),
+    ("marco", &[], false),
+    ("twm", &[], false),
 ];
+
+/// Starter terminal binaries auto-launched when a virtual session only has a bare WM or bare Xvfb.
+const STARTER_TERMINALS: &[&str] = &[
+    "x-terminal-emulator",
+    "xfce4-terminal",
+    "gnome-terminal",
+    "konsole",
+    "mate-terminal",
+    "lxterminal",
+    "alacritty",
+    "kitty",
+    "xterm",
+    "urxvt",
+];
+
+/// Clean slate-blue backdrop RGB painted onto bare Xvfb root windows (never pure #000000 black).
+const VIRTUAL_BACKDROP_RGB: u32 = 0x001B_263B;
 
 /// Configure a child command so the Linux kernel automatically sends `SIGTERM` if the spawning
 /// `ferrumd-backend` thread / process dies (even on `SIGKILL`).
@@ -59,6 +84,7 @@ pub struct VirtualSessionBackend {
     display_name: String,
     xvfb: Child,
     wm: Option<Child>,
+    helper_app: Option<Child>,
     inner: X11Backend,
 }
 
@@ -132,25 +158,31 @@ impl VirtualSessionBackend {
         std::env::set_var("DISPLAY", &display_name);
         std::env::remove_var("XAUTHORITY");
 
-        let wm = spawn_virtual_wm(&args.virtual_wm, &display_name);
-
-        let inner = match X11Backend::connect(Some(&display_name)) {
+        let mut inner = match X11Backend::connect_checked(Some(&display_name), true) {
             Ok(b) => b,
             Err(e) => {
-                if let Some(mut w) = wm {
-                    let _ = w.kill();
-                    let _ = w.wait();
-                }
                 let _ = xvfb.kill();
                 let _ = xvfb.wait();
                 return Err(e).context("failed to attach X11Backend to freshly spawned Xvfb");
             }
         };
 
+        // Paint a visible slate-blue backdrop onto Xvfb's root window immediately so even a
+        // bare WM or minimal server without a DE never appears as a broken black screen.
+        inner.paint_virtual_backdrop(VIRTUAL_BACKDROP_RGB);
+
+        let (wm, is_full_de) = spawn_virtual_wm(&args.virtual_wm, &display_name);
+        let helper_app = if !is_full_de && !args.virtual_wm.trim().eq_ignore_ascii_case("none") {
+            spawn_starter_terminal(&display_name)
+        } else {
+            None
+        };
+
         Ok(Self {
             display_name,
             xvfb,
             wm,
+            helper_app,
             inner,
         })
     }
@@ -189,6 +221,10 @@ fn read_displayfd_with_timeout(file: &mut File, timeout_ms: libc::c_int) -> Resu
 impl Drop for VirtualSessionBackend {
     fn drop(&mut self) {
         debug!("shutting down virtual X11 session {}", self.display_name);
+        if let Some(ref mut app) = self.helper_app {
+            let _ = app.kill();
+            let _ = app.wait();
+        }
         if let Some(ref mut wm) = self.wm {
             let _ = wm.kill();
             let _ = wm.wait();
@@ -250,56 +286,104 @@ impl DesktopBackend for VirtualSessionBackend {
     }
 }
 
-fn spawn_virtual_wm(spec: &str, display_name: &str) -> Option<Child> {
+fn configure_clean_virtual_env(cmd: &mut Command, display_name: &str) {
+    cmd.env("DISPLAY", display_name)
+        .env("XDG_SESSION_TYPE", "x11")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("SESSION_MANAGER")
+        .env_remove("XDG_SESSION_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    attach_parent_death_sig(cmd, None);
+}
+
+fn spawn_virtual_wm(spec: &str, display_name: &str) -> (Option<Child>, bool) {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         debug!("virtual session configured without WM (virtual_wm={trimmed})");
-        return None;
+        return (None, false);
     }
 
+    let dbus_run = find_in_path("dbus-run-session");
+
     if trimmed.eq_ignore_ascii_case("auto") {
-        for &(bin, extra_args) in AUTO_VIRTUAL_WMS {
+        for &(bin, extra_args, is_full_de) in AUTO_VIRTUAL_WMS {
             if let Some(path) = find_in_path(bin) {
-                let mut cmd = Command::new(&path);
-                cmd.args(extra_args)
-                    .env("DISPLAY", display_name)
-                    .env_remove("XAUTHORITY")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                attach_parent_death_sig(&mut cmd, None);
+                let mut cmd = if is_full_de {
+                    if let Some(ref dbus_bin) = dbus_run {
+                        let mut c = Command::new(dbus_bin);
+                        c.arg("--").arg(&path).args(extra_args);
+                        c
+                    } else {
+                        let mut c = Command::new(&path);
+                        c.args(extra_args);
+                        c
+                    }
+                } else {
+                    let mut c = Command::new(&path);
+                    c.args(extra_args);
+                    c
+                };
+                configure_clean_virtual_env(&mut cmd, display_name);
                 match cmd.spawn() {
                     Ok(child) => {
-                        info!("spawned virtual window manager '{bin}' on {display_name}");
-                        return Some(child);
+                        info!(
+                            "spawned virtual {} '{bin}' on {display_name}",
+                            if is_full_de { "desktop session" } else { "window manager" }
+                        );
+                        return (Some(child), is_full_de);
                     }
                     Err(e) => warn!("failed to launch '{bin}': {e}"),
                 }
             }
         }
-        debug!("no desktop WM binary found for auto virtual session; running bare Xvfb");
-        return None;
+        warn!("no Linux desktop/WM binary found for virtual session (install xfce4, mate, openbox, or xterm); running bare Xvfb with slate backdrop");
+        return (None, false);
     }
 
     let mut parts = trimmed.split_whitespace();
-    let bin = parts.next()?;
+    let Some(bin) = parts.next() else {
+        return (None, false);
+    };
     let args: Vec<&str> = parts.collect();
-    let mut cmd = Command::new(bin);
-    cmd.args(&args)
-        .env("DISPLAY", display_name)
-        .env_remove("XAUTHORITY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    attach_parent_death_sig(&mut cmd, None);
+    let mut cmd = if let Some(ref dbus_bin) = dbus_run {
+        let mut c = Command::new(dbus_bin);
+        c.arg("--").arg(bin).args(&args);
+        c
+    } else {
+        let mut c = Command::new(bin);
+        c.args(&args);
+        c
+    };
+    configure_clean_virtual_env(&mut cmd, display_name);
     match cmd.spawn() {
         Ok(child) => {
             info!("spawned custom virtual session command '{trimmed}' on {display_name}");
-            Some(child)
+            (Some(child), true)
         }
         Err(e) => {
             warn!("failed to spawn custom virtual WM '{trimmed}': {e}");
-            None
+            (None, false)
         }
     }
+}
+
+fn spawn_starter_terminal(display_name: &str) -> Option<Child> {
+    for &term in STARTER_TERMINALS {
+        if let Some(path) = find_in_path(term) {
+            let mut cmd = Command::new(&path);
+            configure_clean_virtual_env(&mut cmd, display_name);
+            match cmd.spawn() {
+                Ok(child) => {
+                    info!("spawned starter terminal '{term}' inside virtual display {display_name}");
+                    return Some(child);
+                }
+                Err(e) => debug!("failed to launch starter terminal '{term}': {e}"),
+            }
+        }
+    }
+    None
 }

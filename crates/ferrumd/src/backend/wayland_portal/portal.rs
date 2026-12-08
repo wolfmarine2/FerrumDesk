@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use fdp_protocol::{DisplayInfo, KeyEvent, MouseButton, PointerButton, PointerMove, PointerScroll};
@@ -284,14 +285,14 @@ fn call_portal_request(
 
     let req_path = predicted_request_path(conn, &token)?;
     let req_proxy = Proxy::new(conn, PORTAL_DEST, req_path.as_str(), IFACE_REQUEST)?;
-    let mut signals = req_proxy.receive_signal("Response")?;
+    let signals = req_proxy.receive_signal("Response")?;
 
     let _returned_path: OwnedObjectPath = match session_handle {
         Some(sh) => proxy.call(method, &(sh.as_ref(), options))?,
         None => proxy.call(method, &(options,))?,
     };
 
-    wait_portal_response(&mut signals, method)
+    wait_portal_response(signals, method)
 }
 
 fn call_portal_start(
@@ -305,23 +306,40 @@ fn call_portal_start(
 
     let req_path = predicted_request_path(conn, &token)?;
     let req_proxy = Proxy::new(conn, PORTAL_DEST, req_path.as_str(), IFACE_REQUEST)?;
-    let mut signals = req_proxy.receive_signal("Response")?;
+    let signals = req_proxy.receive_signal("Response")?;
 
     let parent_window = "";
     let _returned_path: OwnedObjectPath =
         proxy.call("Start", &(session_handle.as_ref(), parent_window, options))?;
 
-    wait_portal_response(&mut signals, "Start")
+    wait_portal_response(signals, "Start")
 }
 
 fn wait_portal_response(
-    signals: &mut zbus::blocking::proxy::SignalIterator<'_>,
+    signals: zbus::blocking::proxy::SignalIterator<'static>,
     method: &str,
 ) -> Result<HashMap<String, OwnedValue>> {
-    let msg = signals
-        .next()
-        .with_context(|| format!("D-Bus signal stream closed waiting for Portal {method}"))?;
-    let (response_code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize()?;
+    let method_owned = method.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut iter = signals;
+        let res = match iter.next() {
+            Some(msg) => msg
+                .body()
+                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                .map_err(anyhow::Error::from),
+            None => Err(anyhow::anyhow!(
+                "D-Bus signal stream closed waiting for Portal {method_owned}"
+            )),
+        };
+        let _ = tx.send(res);
+    });
+
+    let (response_code, results) = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| {
+        anyhow::anyhow!(
+            "timed out waiting 20s for Portal {method} response (the remote Wayland desktop may be locked or waiting for interactive approval)"
+        )
+    })??;
     if response_code != 0 {
         bail!("Portal {method} rejected with response code {response_code}");
     }

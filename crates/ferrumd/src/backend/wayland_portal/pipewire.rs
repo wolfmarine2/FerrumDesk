@@ -15,7 +15,8 @@ use libloading::{Library, Symbol};
 use tracing::{debug, warn};
 
 use crate::backend::wayland_portal::spa_pod::{
-    build_video_enum_format_pod, parse_video_format_pod, NegotiatedVideoFormat, SPA_PARAM_FORMAT,
+    build_video_buffers_param_pod, build_video_enum_format_pod, parse_video_format_pod,
+    NegotiatedVideoFormat, SPA_PARAM_FORMAT,
 };
 use crate::backend::CapturedFrame;
 
@@ -127,6 +128,8 @@ type FnPwStreamConnect =
     unsafe extern "C" fn(*mut c_void, c_int, u32, c_uint, *mut *const SpaPodHeader, u32) -> c_int;
 type FnPwStreamDisconnect = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnPwStreamDestroy = unsafe extern "C" fn(*mut c_void);
+type FnPwStreamUpdateParams =
+    unsafe extern "C" fn(*mut c_void, *mut *const SpaPodHeader, u32) -> c_int;
 type FnPwStreamDequeueBuffer = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
 type FnPwStreamQueueBuffer = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 
@@ -150,6 +153,7 @@ struct PipeWireApi {
     pw_stream_connect: FnPwStreamConnect,
     pw_stream_disconnect: FnPwStreamDisconnect,
     pw_stream_destroy: FnPwStreamDestroy,
+    pw_stream_update_params: FnPwStreamUpdateParams,
     pw_stream_dequeue_buffer: FnPwStreamDequeueBuffer,
     pw_stream_queue_buffer: FnPwStreamQueueBuffer,
 }
@@ -186,6 +190,10 @@ impl PipeWireApi {
                 pw_stream_connect: sym!(b"pw_stream_connect\0", FnPwStreamConnect),
                 pw_stream_disconnect: sym!(b"pw_stream_disconnect\0", FnPwStreamDisconnect),
                 pw_stream_destroy: sym!(b"pw_stream_destroy\0", FnPwStreamDestroy),
+                pw_stream_update_params: sym!(
+                    b"pw_stream_update_params\0",
+                    FnPwStreamUpdateParams
+                ),
                 pw_stream_dequeue_buffer: sym!(
                     b"pw_stream_dequeue_buffer\0",
                     FnPwStreamDequeueBuffer
@@ -199,6 +207,7 @@ impl PipeWireApi {
 
 struct StreamCallbackData {
     stream: *mut c_void,
+    update_params_fn: FnPwStreamUpdateParams,
     dequeue_fn: FnPwStreamDequeueBuffer,
     queue_fn: FnPwStreamQueueBuffer,
     display_id: u32,
@@ -241,6 +250,14 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
         );
         if let Ok(mut guard) = cb.format.lock() {
             *guard = Some(fmt);
+        }
+        // Advertise CPU-mappable MemFd/MemPtr buffers so GNOME/KDE compositors don't hand us
+        // opaque GPU-tiled DMA-BUFs that read back as black/corrupted on CPU mmap!
+        let buf_pod = build_video_buffers_param_pod(fmt.width, fmt.height);
+        let mut params_ptr = buf_pod.as_ptr() as *const SpaPodHeader;
+        let rc = (cb.update_params_fn)(cb.stream, &mut params_ptr, 1);
+        if rc < 0 {
+            warn!("pw_stream_update_params(SPA_PARAM_Buffers) returned {rc}");
         }
     }
 }
@@ -409,6 +426,7 @@ impl PipeWireReceiver {
             let latest_frame = Arc::new(Mutex::new(None));
             let mut cb_data = Box::new(StreamCallbackData {
                 stream,
+                update_params_fn: api.pw_stream_update_params,
                 dequeue_fn: api.pw_stream_dequeue_buffer,
                 queue_fn: api.pw_stream_queue_buffer,
                 display_id,

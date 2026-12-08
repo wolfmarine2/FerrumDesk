@@ -9,7 +9,7 @@ use x11rb::protocol::damage::{ConnectionExt as DamageExt, ReportLevel};
 use x11rb::protocol::randr::{self, ConnectionExt as RandrExt};
 use x11rb::protocol::shm::ConnectionExt as ShmExt;
 use x11rb::protocol::xfixes::ConnectionExt as XfixesExt;
-use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, ImageFormat};
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as XprotoExt, ImageFormat};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use xxhash_rust::xxh3::xxh3_64;
@@ -99,6 +99,7 @@ pub struct X11Capturer {
     shm: Option<ShmSegment>,
     pending_damage: Vec<Rect>,
     force_full_damage: bool,
+    frames_since_full_scan: u32,
 }
 
 impl X11Capturer {
@@ -178,7 +179,34 @@ impl X11Capturer {
             shm,
             pending_damage: Vec::new(),
             force_full_damage: true,
+            frames_since_full_scan: 0,
         })
+    }
+
+    /// Detect whether this X11 display is actually Xwayland (whose root window returns
+    /// all-zero black pixels on Wayland compositors while XFixes still returns a cursor).
+    pub fn is_xwayland(&self, conn: &RustConnection, displays: &[DisplayInfo]) -> bool {
+        if displays
+            .iter()
+            .any(|d| d.name.to_ascii_uppercase().starts_with("XWAYLAND"))
+        {
+            return true;
+        }
+        conn.query_extension(b"XWAYLAND")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.present)
+    }
+
+    /// Paint a solid RGB background on the root window (used for headless virtual sessions
+    /// so bare Xvfb / bare WMs never appear indistinguishable from a black-screen error).
+    pub fn paint_solid_background(&mut self, conn: &RustConnection, rgb_pixel: u32) {
+        let aux = ChangeWindowAttributesAux::new().background_pixel(rgb_pixel);
+        if conn.change_window_attributes(self.root, &aux).is_ok() {
+            let _ = conn.clear_area(false, self.root, 0, 0, 0, 0);
+            let _ = conn.flush();
+            self.force_full_damage = true;
+        }
     }
 
     pub fn backend_label(&self) -> &'static str {
@@ -371,8 +399,18 @@ impl X11Capturer {
             self.fallback_get_image(conn, cap_x, cap_y, cap_w, cap_h)?
         };
 
-        let damage_rects = if self.force_full_damage || self.damage_id.is_none() {
+        // Periodically run a full XXH3 tile scan (every 10 frames or whenever XDamage reports
+        // nothing). HybridTileEncoder skips unchanged tiles via XXH3-64 (~0.4ms for 1080p, 0 wire
+        // bytes when static), guaranteeing redirected compositor overlays and late-starting
+        // virtual WMs can never freeze on an initial black frame!
+        self.frames_since_full_scan = self.frames_since_full_scan.saturating_add(1);
+        let damage_rects = if self.force_full_damage
+            || self.damage_id.is_none()
+            || self.pending_damage.is_empty()
+            || self.frames_since_full_scan >= 10
+        {
             self.force_full_damage = false;
+            self.frames_since_full_scan = 0;
             self.pending_damage.clear();
             None
         } else {
@@ -399,7 +437,11 @@ impl X11Capturer {
                     }
                 }
             }
-            Some(mapped)
+            if mapped.is_empty() {
+                None
+            } else {
+                Some(mapped)
+            }
         };
 
         Ok(CapturedFrame {
@@ -468,6 +510,10 @@ impl X11Capturer {
 
     /// Dynamically switch monitor resolution using XRandR (matches existing mode or registers
     /// a new synthetic mode for virtual / Xvfb / dummy outputs).
+    ///
+    /// Preserves the previous CRTC configuration and rolls back cleanly if mode application fails,
+    /// and always refreshes `config_timestamp` after disabling CRTC to avoid `INVALID_CONFIG_TIME`
+    /// blank screens!
     pub fn resize_display(
         &mut self,
         conn: &RustConnection,
@@ -477,6 +523,10 @@ impl X11Capturer {
         if !self.has_randr || width < 320 || height < 240 {
             return Ok(false);
         }
+        if width == self.root_width && height == self.root_height {
+            return Ok(false);
+        }
+
         let res = conn
             .randr_get_screen_resources_current(self.root)?
             .reply()?;
@@ -493,6 +543,14 @@ impl X11Capturer {
         } else {
             return Ok(false);
         };
+
+        // Snapshot previous CRTC & screen state so we can rollback cleanly on any failure
+        let prev_crtc = conn
+            .randr_get_crtc_info(crtc_id, res.config_timestamp)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let prev_root_w = self.root_width;
+        let prev_root_h = self.root_height;
 
         // Find existing mode matching requested width x height, or create a synthetic mode.
         let mode_id = if let Some(m) = res
@@ -533,12 +591,17 @@ impl X11Capturer {
         let mm_w = ((u32::from(width) * 254) / 960).max(1);
         let mm_h = ((u32::from(height) * 254) / 960).max(1);
 
-        // Temporarily disable CRTC if screen shrinks, update screen size, then enable target mode
+        // Refresh config_timestamp before disabling CRTC (mode creation updates config_timestamp!)
+        let res_pre = conn
+            .randr_get_screen_resources_current(self.root)?
+            .reply()?;
+
+        // Temporarily disable CRTC so RRSetScreenSize can shrink or grow freely
         let _ = conn
             .randr_set_crtc_config(
                 crtc_id,
                 x11rb::CURRENT_TIME,
-                res.config_timestamp,
+                res_pre.config_timestamp,
                 0,
                 0,
                 0,
@@ -547,30 +610,79 @@ impl X11Capturer {
             )?
             .reply();
 
-        if let Ok(cookie) = conn.randr_set_screen_size(self.root, width, height, mm_w, mm_h) {
-            let _ = cookie.check();
-        }
+        let screen_ok = conn
+            .randr_set_screen_size(self.root, width, height, mm_w, mm_h)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some();
 
-        let set_reply = conn
-            .randr_set_crtc_config(
+        // CRITICAL: Re-fetch fresh config_timestamp after CRTC disable + SetScreenSize!
+        // Reusing stale config_timestamp fails with SetConfig::INVALID_CONFIG_TIME and leaves
+        // the monitor CRTC turned OFF (black screen)!
+        let res_post = conn
+            .randr_get_screen_resources_current(self.root)?
+            .reply()?;
+
+        let apply_ok = if screen_ok {
+            conn.randr_set_crtc_config(
                 crtc_id,
                 x11rb::CURRENT_TIME,
-                res.config_timestamp,
+                res_post.config_timestamp,
                 0,
                 0,
                 mode_id,
                 randr::Rotation::ROTATE0,
                 &[output],
-            )?
-            .reply()?;
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == randr::SetConfig::SUCCESS)
+        } else {
+            false
+        };
 
-        if set_reply.status == randr::SetConfig::SUCCESS {
+        if apply_ok {
             self.root_width = width;
             self.root_height = height;
             self.force_full_damage = true;
             debug!("XRandR resized display to {width}x{height}");
             return Ok(true);
         }
+
+        // Rollback to previous CRTC configuration so we NEVER leave a disabled/black display!
+        warn!(
+            "XRandR resize to {width}x{height} rejected by server; restoring {}x{}",
+            prev_root_w, prev_root_h
+        );
+        let prev_mm_w = ((u32::from(prev_root_w) * 254) / 960).max(1);
+        let prev_mm_h = ((u32::from(prev_root_h) * 254) / 960).max(1);
+        if let Ok(cookie) =
+            conn.randr_set_screen_size(self.root, prev_root_w, prev_root_h, prev_mm_w, prev_mm_h)
+        {
+            let _ = cookie.check();
+        }
+        if let Some(prev) = prev_crtc {
+            if prev.mode != 0 && !prev.outputs.is_empty() {
+                if let Some(res_rb) = conn
+                    .randr_get_screen_resources_current(self.root)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                {
+                    let _ = conn.randr_set_crtc_config(
+                        crtc_id,
+                        x11rb::CURRENT_TIME,
+                        res_rb.config_timestamp,
+                        prev.x,
+                        prev.y,
+                        prev.mode,
+                        prev.rotation,
+                        &prev.outputs,
+                    );
+                    let _ = conn.flush();
+                }
+            }
+        }
+        self.force_full_damage = true;
         Ok(false)
     }
 

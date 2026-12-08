@@ -79,10 +79,20 @@ pub fn discover_session(args: &CliArgs) -> SessionContext {
     }
 
     // 2. Scan /proc/<pid>/environ for active graphical desktop processes owned by current UID
-    if let Some((proc_name, proc_env)) = scan_proc_for_graphical_env(uid) {
-        notes.push(format!(
-            "discovered graphical environment from process '{proc_name}'"
-        ));
+    //    (or, when running as root via SSH, fall back to active logged-in desktop user UID >= 1000
+    //    so root correctly distinguishes Wayland vs Xorg instead of blindly grabbing Xwayland :0!)
+    let mut env_owner_uid = uid;
+    if let Some((owner_uid, proc_name, proc_env)) = scan_proc_for_graphical_env(uid) {
+        env_owner_uid = owner_uid;
+        if owner_uid != uid {
+            notes.push(format!(
+                "discovered graphical environment from process '{proc_name}' (uid={owner_uid})"
+            ));
+        } else {
+            notes.push(format!(
+                "discovered graphical environment from process '{proc_name}'"
+            ));
+        }
         detected_proc_name = Some(proc_name);
         if display.is_none() {
             display = proc_env.get("DISPLAY").cloned();
@@ -93,7 +103,7 @@ pub fn discover_session(args: &CliArgs) -> SessionContext {
         if wayland_display.is_none() {
             wayland_display = proc_env.get("WAYLAND_DISPLAY").cloned();
         }
-        if dbus_addr.is_none() {
+        if dbus_addr.is_none() && owner_uid == uid {
             dbus_addr = proc_env.get("DBUS_SESSION_BUS_ADDRESS").cloned();
         }
         if raw_desktop.is_none() {
@@ -104,6 +114,12 @@ pub fn discover_session(args: &CliArgs) -> SessionContext {
         }
         if raw_session_type.is_none() {
             raw_session_type = proc_env.get("XDG_SESSION_TYPE").cloned();
+        }
+        if xdg_runtime_dir.is_none() || (owner_uid != uid && uid == 0) {
+            let owner_rt = PathBuf::from(format!("/run/user/{owner_uid}"));
+            if owner_rt.is_dir() {
+                xdg_runtime_dir = Some(owner_rt);
+            }
         }
     }
 
@@ -119,7 +135,7 @@ pub fn discover_session(args: &CliArgs) -> SessionContext {
                 wayland_display = Some(sock);
             }
         }
-        if dbus_addr.is_none() {
+        if dbus_addr.is_none() && env_owner_uid == uid {
             let bus_path = runtime_dir.join("bus");
             if is_connectable_unix_socket(&bus_path) {
                 let addr = format!("unix:path={}", bus_path.display());
@@ -155,12 +171,18 @@ pub fn discover_session(args: &CliArgs) -> SessionContext {
     }
 
     // 6. Classify DisplayServerKind and DesktopEnvironment
-    let display_server = classify_display_server(
+    let mut display_server = classify_display_server(
         raw_session_type.as_deref(),
         wayland_display.as_deref(),
         display.as_deref(),
         xdg_runtime_dir.as_deref(),
     );
+    if matches!(
+        detected_proc_name.as_deref(),
+        Some("Xwayland" | "kwin_wayland" | "sway" | "Hyprland" | "hyprland" | "labwc" | "wayfire" | "river" | "cosmic-comp" | "weston")
+    ) {
+        display_server = DisplayServerKind::Wayland;
+    }
     let desktop_env = classify_desktop_environment(
         raw_desktop.as_deref(),
         detected_proc_name.as_deref(),
@@ -201,10 +223,13 @@ fn env_non_empty(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Inspect `/proc/<pid>/environ` for processes belonging to `uid` that match known Linux DE/WMs.
-fn scan_proc_for_graphical_env(uid: u32) -> Option<(String, HashMap<String, String>)> {
+/// Inspect `/proc/<pid>/environ` for active Linux DE/WMs.
+/// Prefers processes owned by `uid`; when running as `root` (`uid == 0`) with no root desktop,
+/// falls back to the highest-priority active user graphical session (`owner_uid >= 1000`).
+fn scan_proc_for_graphical_env(uid: u32) -> Option<(u32, String, HashMap<String, String>)> {
     let entries = fs::read_dir("/proc").ok()?;
-    let mut best_match: Option<(usize, String, HashMap<String, String>)> = None;
+    let mut own_best: Option<(usize, u32, String, HashMap<String, String>)> = None;
+    let mut other_best: Option<(usize, u32, String, HashMap<String, String>)> = None;
 
     for entry in entries.flatten() {
         let fname = entry.file_name();
@@ -218,7 +243,8 @@ fn scan_proc_for_graphical_env(uid: u32) -> Option<(String, HashMap<String, Stri
         let Ok(meta) = fs::metadata(&proc_dir) else {
             continue;
         };
-        if meta.uid() != uid {
+        let proc_uid = meta.uid();
+        if proc_uid != uid && !(uid == 0 && proc_uid >= 1000) {
             continue;
         }
         let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
@@ -236,15 +262,22 @@ fn scan_proc_for_graphical_env(uid: u32) -> Option<(String, HashMap<String, Stri
             continue;
         }
 
-        let is_better = best_match
+        let target = if proc_uid == uid {
+            &mut own_best
+        } else {
+            &mut other_best
+        };
+        let is_better = target
             .as_ref()
-            .is_none_or(|(best_prio, _, _)| priority < *best_prio);
+            .is_none_or(|(best_prio, _, _, _)| priority < *best_prio);
         if is_better {
-            best_match = Some((priority, comm.to_string(), env_map));
+            *target = Some((priority, proc_uid, comm.to_string(), env_map));
         }
     }
 
-    best_match.map(|(_, name, map)| (name, map))
+    own_best
+        .or(other_best)
+        .map(|(_, owner_uid, name, map)| (owner_uid, name, map))
 }
 
 pub(crate) fn parse_proc_environ(raw: &[u8]) -> HashMap<String, String> {

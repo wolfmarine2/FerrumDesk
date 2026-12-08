@@ -154,6 +154,11 @@ pub fn ordered_backend_candidates(
             }
         }
         DisplayServerKind::Wayland => {
+            if ctx.uid == 0 && ctx.has_drm_device {
+                // Root SSH sessions typically cannot interactively approve a user's Wayland Portal
+                // dialog, whereas root has CAP_SYS_ADMIN for zero-prompt DRM/KMS scanout capture!
+                chain.push(BackendKind::DrmKms);
+            }
             if ctx.desktop_env.is_wlroots_family() {
                 chain.push(BackendKind::WaylandWlr);
                 if ctx.dbus_session_bus_address.is_some() && ctx.has_libpipewire {
@@ -166,7 +171,7 @@ pub fn ordered_backend_candidates(
                 }
                 chain.push(BackendKind::WaylandWlr);
             }
-            if ctx.has_drm_device {
+            if ctx.uid != 0 && ctx.has_drm_device {
                 chain.push(BackendKind::DrmKms);
             }
             if fallback_virtual && ctx.has_xvfb {
@@ -209,8 +214,9 @@ pub fn open_best_backend(ctx: &SessionContext, args: &CliArgs) -> Result<Box<dyn
             ctx.desktop_env,
             ctx.display_server
         );
+        let allow_xwayland = args.effective_backend() == BackendChoice::X11;
         let attempt: Result<Box<dyn DesktopBackend>> = match kind {
-            BackendKind::X11 => x11::X11Backend::connect(ctx.display.as_deref())
+            BackendKind::X11 => x11::X11Backend::connect_checked(ctx.display.as_deref(), allow_xwayland)
                 .map(|b| Box::new(b) as Box<dyn DesktopBackend>),
             BackendKind::WaylandWlr => wayland_wlr::WaylandWlrBackend::connect(ctx)
                 .map(|b| Box::new(b) as Box<dyn DesktopBackend>),

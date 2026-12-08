@@ -4,14 +4,24 @@
 use fdp_protocol::PixelFormat;
 
 pub const SPA_TYPE_ID: u32 = 3;
+pub const SPA_TYPE_INT: u32 = 4;
 pub const SPA_TYPE_RECTANGLE: u32 = 10;
 pub const SPA_TYPE_FRACTION: u32 = 11;
 pub const SPA_TYPE_OBJECT: u32 = 15;
 pub const SPA_TYPE_CHOICE: u32 = 19;
 
 pub const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
+pub const SPA_TYPE_OBJECT_PARAM_BUFFERS: u32 = 0x40004;
 pub const SPA_PARAM_ENUM_FORMAT: u32 = 3;
 pub const SPA_PARAM_FORMAT: u32 = 4;
+pub const SPA_PARAM_BUFFERS: u32 = 5;
+
+pub const SPA_PARAM_BUFFERS_BUFFERS: u32 = 1;
+pub const SPA_PARAM_BUFFERS_BLOCKS: u32 = 2;
+pub const SPA_PARAM_BUFFERS_SIZE: u32 = 3;
+pub const SPA_PARAM_BUFFERS_STRIDE: u32 = 4;
+pub const SPA_PARAM_BUFFERS_ALIGN: u32 = 5;
+pub const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 
 pub const SPA_FORMAT_MEDIA_TYPE: u32 = 1;
 pub const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
@@ -24,6 +34,7 @@ pub const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
 
 pub const SPA_CHOICE_RANGE: u32 = 1;
 pub const SPA_CHOICE_ENUM: u32 = 3;
+pub const SPA_CHOICE_FLAGS: u32 = 4;
 
 pub const SPA_VIDEO_FORMAT_RGBX: u32 = 7;
 pub const SPA_VIDEO_FORMAT_BGRX: u32 = 8;
@@ -166,6 +177,79 @@ fn push_prop_choice_frac_range(
     let body_len = (buf.len() - body_start) as u32;
     buf[pod_len_pos..pod_len_pos + 4].copy_from_slice(&body_len.to_ne_bytes());
     pad8(buf);
+}
+
+fn push_prop_int(buf: &mut Vec<u8>, key: u32, value: i32) {
+    push_u32(buf, key);
+    push_u32(buf, 0);
+    push_u32(buf, 4);
+    push_u32(buf, SPA_TYPE_INT);
+    buf.extend_from_slice(&value.to_ne_bytes());
+    pad8(buf);
+}
+
+fn push_prop_choice_int_range(buf: &mut Vec<u8>, key: u32, def: i32, min: i32, max: i32) {
+    push_u32(buf, key);
+    push_u32(buf, 0);
+    let pod_len_pos = buf.len();
+    push_u32(buf, 0);
+    push_u32(buf, SPA_TYPE_CHOICE);
+    let body_start = buf.len();
+    push_u32(buf, SPA_CHOICE_RANGE);
+    push_u32(buf, 0);
+    push_u32(buf, 4);
+    push_u32(buf, SPA_TYPE_INT);
+    for v in [def, min, max] {
+        buf.extend_from_slice(&v.to_ne_bytes());
+    }
+    let body_len = (buf.len() - body_start) as u32;
+    buf[pod_len_pos..pod_len_pos + 4].copy_from_slice(&body_len.to_ne_bytes());
+    pad8(buf);
+}
+
+fn push_prop_choice_int_flags(buf: &mut Vec<u8>, key: u32, mask: i32) {
+    push_u32(buf, key);
+    push_u32(buf, 0);
+    let pod_len_pos = buf.len();
+    push_u32(buf, 0);
+    push_u32(buf, SPA_TYPE_CHOICE);
+    let body_start = buf.len();
+    push_u32(buf, SPA_CHOICE_FLAGS);
+    push_u32(buf, 0);
+    push_u32(buf, 4);
+    push_u32(buf, SPA_TYPE_INT);
+    buf.extend_from_slice(&mask.to_ne_bytes());
+    let body_len = (buf.len() - body_start) as u32;
+    buf[pod_len_pos..pod_len_pos + 4].copy_from_slice(&body_len.to_ne_bytes());
+    pad8(buf);
+}
+
+/// Build an 8-byte-aligned `SPA_PARAM_Buffers` object requesting CPU-mappable `MemFd`/`MemPtr`
+/// video buffers so GNOME Mutter / KDE KWin deliver readable pixel data instead of opaque tiled DMA-BUF.
+pub fn build_video_buffers_param_pod(width: u32, height: u32) -> SpaPodBuffer {
+    let stride = (width.max(1) * 4) as i32;
+    let size = (width.max(1) * height.max(1) * 4) as i32;
+    let data_type_mask = (1i32 << 1) | (1i32 << 2); // SPA_DATA_MemPtr | SPA_DATA_MemFd
+
+    let mut buf = Vec::with_capacity(192);
+    push_u32(&mut buf, 0);
+    push_u32(&mut buf, SPA_TYPE_OBJECT);
+    let body_start = buf.len();
+
+    push_u32(&mut buf, SPA_TYPE_OBJECT_PARAM_BUFFERS);
+    push_u32(&mut buf, SPA_PARAM_BUFFERS);
+
+    push_prop_choice_int_range(&mut buf, SPA_PARAM_BUFFERS_BUFFERS, 4, 2, 16);
+    push_prop_int(&mut buf, SPA_PARAM_BUFFERS_BLOCKS, 1);
+    push_prop_int(&mut buf, SPA_PARAM_BUFFERS_SIZE, size);
+    push_prop_int(&mut buf, SPA_PARAM_BUFFERS_STRIDE, stride);
+    push_prop_int(&mut buf, SPA_PARAM_BUFFERS_ALIGN, 16);
+    push_prop_choice_int_flags(&mut buf, SPA_PARAM_BUFFERS_DATA_TYPE, data_type_mask);
+
+    let body_len = (buf.len() - body_start) as u32;
+    buf[0..4].copy_from_slice(&body_len.to_ne_bytes());
+    pad8(&mut buf);
+    SpaPodBuffer::from_bytes(buf)
 }
 
 /// Build an 8-byte-aligned `SPA_PARAM_EnumFormat` object requesting raw BGRx/BGRA/RGBx/RGBA video.
