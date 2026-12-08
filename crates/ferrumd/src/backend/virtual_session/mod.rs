@@ -332,7 +332,11 @@ fn spawn_virtual_wm(spec: &str, display_name: &str) -> (Option<Child>, bool) {
                     Ok(child) => {
                         info!(
                             "spawned virtual {} '{bin}' on {display_name}",
-                            if is_full_de { "desktop session" } else { "window manager" }
+                            if is_full_de {
+                                "desktop session"
+                            } else {
+                                "window manager"
+                            }
                         );
                         return (Some(child), is_full_de);
                     }
@@ -378,7 +382,9 @@ fn spawn_starter_terminal(display_name: &str) -> Option<Child> {
             configure_clean_virtual_env(&mut cmd, display_name);
             match cmd.spawn() {
                 Ok(child) => {
-                    info!("spawned starter terminal '{term}' inside virtual display {display_name}");
+                    info!(
+                        "spawned starter terminal '{term}' inside virtual display {display_name}"
+                    );
                     return Some(child);
                 }
                 Err(e) => debug!("failed to launch starter terminal '{term}': {e}"),

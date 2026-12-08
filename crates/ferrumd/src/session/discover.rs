@@ -179,7 +179,18 @@ pub fn discover_session(args: &CliArgs) -> SessionContext {
     );
     if matches!(
         detected_proc_name.as_deref(),
-        Some("Xwayland" | "kwin_wayland" | "sway" | "Hyprland" | "hyprland" | "labwc" | "wayfire" | "river" | "cosmic-comp" | "weston")
+        Some(
+            "Xwayland"
+                | "kwin_wayland"
+                | "sway"
+                | "Hyprland"
+                | "hyprland"
+                | "labwc"
+                | "wayfire"
+                | "river"
+                | "cosmic-comp"
+                | "weston"
+        )
     ) {
         display_server = DisplayServerKind::Wayland;
     }

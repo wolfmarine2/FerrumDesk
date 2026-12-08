@@ -190,10 +190,7 @@ impl PipeWireApi {
                 pw_stream_connect: sym!(b"pw_stream_connect\0", FnPwStreamConnect),
                 pw_stream_disconnect: sym!(b"pw_stream_disconnect\0", FnPwStreamDisconnect),
                 pw_stream_destroy: sym!(b"pw_stream_destroy\0", FnPwStreamDestroy),
-                pw_stream_update_params: sym!(
-                    b"pw_stream_update_params\0",
-                    FnPwStreamUpdateParams
-                ),
+                pw_stream_update_params: sym!(b"pw_stream_update_params\0", FnPwStreamUpdateParams),
                 pw_stream_dequeue_buffer: sym!(
                     b"pw_stream_dequeue_buffer\0",
                     FnPwStreamDequeueBuffer
