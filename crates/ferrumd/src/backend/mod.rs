@@ -214,12 +214,9 @@ pub fn open_best_backend(ctx: &SessionContext, args: &CliArgs) -> Result<Box<dyn
             ctx.desktop_env,
             ctx.display_server
         );
-        let allow_xwayland = args.effective_backend() == BackendChoice::X11;
         let attempt: Result<Box<dyn DesktopBackend>> = match kind {
-            BackendKind::X11 => {
-                x11::X11Backend::connect_checked(ctx.display.as_deref(), allow_xwayland)
-                    .map(|b| Box::new(b) as Box<dyn DesktopBackend>)
-            }
+            BackendKind::X11 => x11::X11Backend::connect_checked(ctx.display.as_deref(), false)
+                .map(|b| Box::new(b) as Box<dyn DesktopBackend>),
             BackendKind::WaylandWlr => wayland_wlr::WaylandWlrBackend::connect(ctx)
                 .map(|b| Box::new(b) as Box<dyn DesktopBackend>),
             BackendKind::WaylandPortal => wayland_portal::WaylandPortalBackend::connect(ctx)

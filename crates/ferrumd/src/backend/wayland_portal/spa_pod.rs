@@ -18,9 +18,6 @@ pub const SPA_PARAM_BUFFERS: u32 = 5;
 
 pub const SPA_PARAM_BUFFERS_BUFFERS: u32 = 1;
 pub const SPA_PARAM_BUFFERS_BLOCKS: u32 = 2;
-pub const SPA_PARAM_BUFFERS_SIZE: u32 = 3;
-pub const SPA_PARAM_BUFFERS_STRIDE: u32 = 4;
-pub const SPA_PARAM_BUFFERS_ALIGN: u32 = 5;
 pub const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 
 pub const SPA_FORMAT_MEDIA_TYPE: u32 = 1;
@@ -226,12 +223,13 @@ fn push_prop_choice_int_flags(buf: &mut Vec<u8>, key: u32, mask: i32) {
 
 /// Build an 8-byte-aligned `SPA_PARAM_Buffers` object requesting CPU-mappable `MemFd`/`MemPtr`
 /// video buffers so GNOME Mutter / KDE KWin deliver readable pixel data instead of opaque tiled DMA-BUF.
-pub fn build_video_buffers_param_pod(width: u32, height: u32) -> SpaPodBuffer {
-    let stride = (width.max(1) * 4) as i32;
-    let size = (width.max(1) * height.max(1) * 4) as i32;
+///
+/// Intentionally leaves `size` and `stride` unconstrained so Mutter/KWin can use hardware-aligned
+/// row strides without failing PipeWire buffer negotiation!
+pub fn build_video_buffers_param_pod() -> SpaPodBuffer {
     let data_type_mask = (1i32 << 1) | (1i32 << 2); // SPA_DATA_MemPtr | SPA_DATA_MemFd
 
-    let mut buf = Vec::with_capacity(192);
+    let mut buf = Vec::with_capacity(128);
     push_u32(&mut buf, 0);
     push_u32(&mut buf, SPA_TYPE_OBJECT);
     let body_start = buf.len();
@@ -241,9 +239,6 @@ pub fn build_video_buffers_param_pod(width: u32, height: u32) -> SpaPodBuffer {
 
     push_prop_choice_int_range(&mut buf, SPA_PARAM_BUFFERS_BUFFERS, 4, 2, 16);
     push_prop_int(&mut buf, SPA_PARAM_BUFFERS_BLOCKS, 1);
-    push_prop_int(&mut buf, SPA_PARAM_BUFFERS_SIZE, size);
-    push_prop_int(&mut buf, SPA_PARAM_BUFFERS_STRIDE, stride);
-    push_prop_int(&mut buf, SPA_PARAM_BUFFERS_ALIGN, 16);
     push_prop_choice_int_flags(&mut buf, SPA_PARAM_BUFFERS_DATA_TYPE, data_type_mask);
 
     let body_len = (buf.len() - body_start) as u32;

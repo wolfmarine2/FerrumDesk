@@ -93,15 +93,15 @@ impl PortalSession {
             }
         };
 
-        // 3. SelectSources on ScreenCast (types = 1 MONITOR, cursor_mode = 2 embedded, persist_mode = 2)
+        // 3. SelectSources on ScreenCast (types = 1 MONITOR, cursor_mode = 2 embedded)
+        // NOTE: Per the XDG Desktop Portal specification, in a combined RemoteDesktop + ScreenCast
+        // session, `persist_mode` and `restore_token` MUST ONLY be passed to
+        // `RemoteDesktop.SelectDevices`, NOT `ScreenCast.SelectSources` (passing them here causes
+        // `xdg-desktop-portal-gnome` on Ubuntu/Fedora to reject SelectSources!).
         let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
         src_opts.insert("types", Value::from(1u32));
         src_opts.insert("multiple", Value::from(true));
         src_opts.insert("cursor_mode", Value::from(2u32));
-        src_opts.insert("persist_mode", Value::from(2u32));
-        if let Some(ref tok) = saved_token {
-            src_opts.insert("restore_token", Value::from(tok.as_str()));
-        }
         call_portal_request(
             &conn,
             &sc_proxy,
@@ -113,8 +113,16 @@ impl PortalSession {
 
         // 4. Start session (prompts user once if no valid restore_token)
         let start_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        let start_results = call_portal_start(&conn, &rd_proxy, &session_handle, start_opts)
-            .context("Portal RemoteDesktop.Start failed or was cancelled by user")?;
+        let start_results = match call_portal_start(&conn, &rd_proxy, &session_handle, start_opts) {
+            Ok(r) => r,
+            Err(e) => {
+                if saved_token.is_some() {
+                    clear_restore_token();
+                }
+                return Err(e)
+                    .context("Portal RemoteDesktop.Start failed or was cancelled by user");
+            }
+        };
 
         if let Some(new_token) = extract_string(&start_results, "restore_token") {
             if !new_token.is_empty() {
@@ -292,7 +300,7 @@ fn call_portal_request(
         None => proxy.call(method, &(options,))?,
     };
 
-    wait_portal_response(signals, method)
+    wait_portal_response(signals, method, Duration::from_secs(15))
 }
 
 fn call_portal_start(
@@ -312,12 +320,13 @@ fn call_portal_start(
     let _returned_path: OwnedObjectPath =
         proxy.call("Start", &(session_handle.as_ref(), parent_window, options))?;
 
-    wait_portal_response(signals, "Start")
+    wait_portal_response(signals, "Start", Duration::from_secs(60))
 }
 
 fn wait_portal_response(
     signals: zbus::blocking::proxy::SignalIterator<'static>,
     method: &str,
+    timeout: Duration,
 ) -> Result<HashMap<String, OwnedValue>> {
     let method_owned = method.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -335,9 +344,10 @@ fn wait_portal_response(
         let _ = tx.send(res);
     });
 
-    let (response_code, results) = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| {
+    let (response_code, results) = rx.recv_timeout(timeout).map_err(|_| {
         anyhow::anyhow!(
-            "timed out waiting 20s for Portal {method} response (the remote Wayland desktop may be locked or waiting for interactive approval)"
+            "timed out waiting {}s for Portal {method} response (the remote Wayland desktop may be locked or waiting for interactive approval)",
+            timeout.as_secs()
         )
     })??;
     if response_code != 0 {
@@ -348,11 +358,18 @@ fn wait_portal_response(
 
 fn extract_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
     let val = map.get(key)?;
-    val.downcast_ref::<String>().ok().or_else(|| {
-        val.downcast_ref::<zbus::zvariant::Str<'_>>()
-            .ok()
-            .map(|s| s.to_string())
-    })
+    val.downcast_ref::<String>()
+        .ok()
+        .or_else(|| {
+            val.downcast_ref::<zbus::zvariant::Str<'_>>()
+                .ok()
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            val.downcast_ref::<zbus::zvariant::ObjectPath<'_>>()
+                .ok()
+                .map(|p| p.as_str().to_string())
+        })
 }
 
 fn parse_portal_streams(results: &HashMap<String, OwnedValue>) -> Vec<PortalStreamInfo> {
@@ -425,5 +442,33 @@ fn save_restore_token(token: &str) {
     };
     if let Ok(json) = serde_json::to_string_pretty(&payload) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+fn clear_restore_token() {
+    if let Some(path) = restore_token_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_portal_streams_dbus_variant_a_ua_sv() {
+        let mut props: HashMap<String, Value<'_>> = HashMap::new();
+        props.insert("size".into(), Value::from((2560i32, 1440i32)));
+        props.insert("position".into(), Value::from((0i32, 0i32)));
+        let streams_val: OwnedValue = Value::from(vec![(42u32, props)]).try_into().unwrap();
+
+        let mut results: HashMap<String, OwnedValue> = HashMap::new();
+        results.insert("streams".into(), streams_val);
+
+        let parsed = parse_portal_streams(&results);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].node_id, 42);
+        assert_eq!(parsed[0].display.width, 2560);
+        assert_eq!(parsed[0].display.height, 1440);
     }
 }

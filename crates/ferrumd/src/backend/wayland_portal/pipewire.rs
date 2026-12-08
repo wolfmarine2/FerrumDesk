@@ -8,11 +8,12 @@
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use libloading::{Library, Symbol};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::backend::wayland_portal::spa_pod::{
     build_video_buffers_param_pod, build_video_enum_format_pod, parse_video_format_pod,
@@ -208,6 +209,7 @@ struct StreamCallbackData {
     dequeue_fn: FnPwStreamDequeueBuffer,
     queue_fn: FnPwStreamQueueBuffer,
     display_id: u32,
+    logged_first_frame: AtomicBool,
     format: Mutex<Option<NegotiatedVideoFormat>>,
     latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
 }
@@ -241,7 +243,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     }
     let slice = std::slice::from_raw_parts(param as *const u8, total);
     if let Some(fmt) = parse_video_format_pod(slice) {
-        debug!(
+        info!(
             "PipeWire negotiated video format: {}x{} {:?}",
             fmt.width, fmt.height, fmt.pixel_format
         );
@@ -250,7 +252,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
         }
         // Advertise CPU-mappable MemFd/MemPtr buffers so GNOME/KDE compositors don't hand us
         // opaque GPU-tiled DMA-BUFs that read back as black/corrupted on CPU mmap!
-        let buf_pod = build_video_buffers_param_pod(fmt.width, fmt.height);
+        let buf_pod = build_video_buffers_param_pod();
         let mut params_ptr = buf_pod.as_ptr() as *const SpaPodHeader;
         let rc = (cb.update_params_fn)(cb.stream, &mut params_ptr, 1);
         if rc < 0 {
@@ -279,6 +281,13 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             } else {
                 Some(&*d.chunk)
             };
+            // Skip corrupted or 0-byte empty frames (e.g. cursor-only metadata ticks from Mutter)
+            if let Some(c) = chunk {
+                if c.size == 0 || (c.flags & 1) != 0 {
+                    (cb.queue_fn)(cb.stream, pw_buf);
+                    return;
+                }
+            }
             let stride = chunk
                 .and_then(|c| (c.stride > 0).then_some(c.stride as usize))
                 .unwrap_or((fmt.width as usize) * 4);
@@ -308,6 +317,20 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                     0,
                 );
                 if mapped != libc::MAP_FAILED {
+                    #[repr(C)]
+                    struct DmaBufSync {
+                        flags: u64,
+                    }
+                    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200; // _IOW('b', 0, u64)
+                    const DMA_BUF_SYNC_READ_START: u64 = 1;
+                    const DMA_BUF_SYNC_READ_END: u64 = 1 | (1 << 2);
+
+                    if d.type_ == SPA_DATA_DMABUF {
+                        let s = DmaBufSync {
+                            flags: DMA_BUF_SYNC_READ_START,
+                        };
+                        let _ = libc::ioctl(d.fd as c_int, DMA_BUF_IOCTL_SYNC as _, &s);
+                    }
                     let base = (d.mapoffset as usize) + offset;
                     let res = if base + expected <= map_len && copy_size >= expected {
                         let src =
@@ -316,6 +339,12 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                     } else {
                         None
                     };
+                    if d.type_ == SPA_DATA_DMABUF {
+                        let s = DmaBufSync {
+                            flags: DMA_BUF_SYNC_READ_END,
+                        };
+                        let _ = libc::ioctl(d.fd as c_int, DMA_BUF_IOCTL_SYNC as _, &s);
+                    }
                     libc::munmap(mapped, map_len);
                     res
                 } else {
@@ -326,6 +355,12 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             };
 
             if let Some(pixels) = pixels_opt {
+                if !cb.logged_first_frame.swap(true, Ordering::Relaxed) {
+                    info!(
+                        "PipeWire first video frame received: {}x{} {:?} stride={} data_type={}",
+                        fmt.width, fmt.height, fmt.pixel_format, stride, d.type_
+                    );
+                }
                 if let Ok(mut guard) = cb.latest_frame.lock() {
                     *guard = Some(CapturedFrame {
                         display_id: cb.display_id,
@@ -427,6 +462,7 @@ impl PipeWireReceiver {
                 dequeue_fn: api.pw_stream_dequeue_buffer,
                 queue_fn: api.pw_stream_queue_buffer,
                 display_id,
+                logged_first_frame: AtomicBool::new(false),
                 format: Mutex::new(None),
                 latest_frame: Arc::clone(&latest_frame),
             });
