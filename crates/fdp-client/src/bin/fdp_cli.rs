@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use fdp_client::{ClientConfig, ClientEvent, ClientFramebuffer, FdpClient};
+use fdp_protocol::codec::H264Decoder;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing_subscriber::EnvFilter;
 
@@ -99,6 +100,7 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         Commands::Screenshot { out } => {
             let mut fb = ClientFramebuffer::new();
+            let mut h264 = H264Decoder::new();
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut captured = false;
             while Instant::now() < deadline {
@@ -118,6 +120,22 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             break;
                         }
                     }
+                    ClientEvent::Video(video) => {
+                        if client.decode_video_and_ack(&video, &mut fb, &mut h264).await?
+                            && fb.width > 0
+                            && fb.height > 0
+                        {
+                            fb.save_png(&out)?;
+                            println!(
+                                "Saved {}x{} screenshot (H.264) -> {}",
+                                fb.width,
+                                fb.height,
+                                out.display()
+                            );
+                            captured = true;
+                            break;
+                        }
+                    }
                     ClientEvent::Disconnected(r) => bail!("disconnected before frame: {r}"),
                     _ => {}
                 }
@@ -129,6 +147,7 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         Commands::Bench { seconds } => {
             let mut fb = ClientFramebuffer::new();
+            let mut h264 = H264Decoder::new();
             let start = Instant::now();
             let duration = Duration::from_secs(seconds.max(1));
             let mut frames = 0u64;
@@ -144,6 +163,12 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         tiles += frame.tiles.len() as u64;
                         bytes += frame.tiles.iter().map(|t| t.data.len() as u64).sum::<u64>();
                         client.decode_and_ack(&frame, &mut fb).await?;
+                    }
+                    Ok(Ok(ClientEvent::Video(video))) => {
+                        frames += 1;
+                        tiles += 1;
+                        bytes += video.data.len() as u64;
+                        client.decode_video_and_ack(&video, &mut fb, &mut h264).await?;
                     }
                     Ok(Ok(ClientEvent::Disconnected(_))) => break,
                     Ok(Ok(_)) => {}
