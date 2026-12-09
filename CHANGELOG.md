@@ -2,6 +2,22 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.5] - 2026-12-09
+
+### Added
+- **Pure-Rust H.264 Video Stream (FDP 1.1)**:
+  - New `VideoFrame` wire message (`0x23`) carrying complete H.264 Annex-B access units, negotiated via the new `VIDEO_STREAM_H264` capability plus `CodecId::H264` (previously a reserved slot). `FDP_VERSION_MINOR` raised to `1`.
+  - New `fdp-protocol::codec::h264` module built on the pure-Rust `rusty_h264` codec (BSD-2-Clause): BGRA/BGRX/RGBA → I420 conversion, zero-lookahead Constrained Baseline encoder (no B-frames, single reference, Fast preset) and matching decoder with I420 → RGBA output. Explicit IDR on first frame, keyframe requests and quality changes.
+  - `ferrumd` streams H.264 whole frames when both ends negotiate the capability, and **automatically falls back to the hybrid tile encoder** on any encoder init/encode failure (odd resolutions, codec errors) with a forced tile keyframe — old clients keep working unchanged.
+  - `fdp-client`: new `ClientEvent::Video` and `FdpClient::decode_video_and_ack` for H.264 decode + paced `FrameAck`.
+- **Rayon Parallel Tile Encoding**:
+  - `HybridTileEncoder::encode_frame` now extracts, hashes and encodes dirty tiles on a rayon worker pool (single extraction per tile, ordered commit of `prev_hashes` on the calling thread). Measured on 8 cores: 1080p full-frame ~120 FPS (was ~39), 1440p ~64 FPS (was ~22), 4K full-frame ~31 FPS (was ~8); partial-damage paths ~1.9–2.7× faster.
+
+### Fixed
+- **Post-Login Periodic Stalls (`clipboard`)**:
+  - Clipboard polling moved off the capture/input thread into a bounded detached worker (at most one in flight); `wl-paste`/`xclip`/`xsel` helpers are now killed after a 250 ms budget instead of blocking frame delivery indefinitely when a desktop clipboard manager hangs.
+- **Pointer Latency Under Load**: queued pointer-motion events are coalesced to the latest position (buttons/keys/scroll never dropped), capture-error retry reduced from 50 ms to 5 ms, and `Bgrx8888` tile extraction switched to bulk row `memcpy`.
+
 ## [0.1.4] - 2026-12-08
 
 ### Added & Improved
