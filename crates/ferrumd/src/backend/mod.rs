@@ -167,9 +167,12 @@ pub fn ordered_backend_candidates(
             }
         }
         DisplayServerKind::Wayland => {
-            if ctx.uid == 0 && ctx.has_drm_device {
-                // Root SSH sessions typically cannot interactively approve a user's Wayland Portal
-                // dialog, whereas root has CAP_SYS_ADMIN for zero-prompt DRM/KMS scanout capture!
+            // Zero-prompt DRM/KMS scanout capture first whenever a CRTC is actually lit and we
+            // can read it (root, or `video` group / logind session). This is how RustDesk and
+            // CrossDesk avoid the portal dialog on Wayland: reading the scanout needs no user
+            // authorization and also works on the lock screen. Portal stays as the fallback for
+            // unprivileged sessions or when nothing is scanning out.
+            if ctx.has_drm_device && crate::backend::drm_kms::has_active_scanout() {
                 chain.push(BackendKind::DrmKms);
             }
             if ctx.desktop_env.is_wlroots_family() {
@@ -184,7 +187,7 @@ pub fn ordered_backend_candidates(
                 }
                 chain.push(BackendKind::WaylandWlr);
             }
-            if ctx.uid != 0 && ctx.has_drm_device {
+            if ctx.has_drm_device && !chain.contains(&BackendKind::DrmKms) {
                 chain.push(BackendKind::DrmKms);
             }
         }
@@ -318,10 +321,28 @@ mod tests {
     fn active_wayland_desktop_never_silently_falls_back_to_virtual_xvfb() {
         let ctx = sample_ctx(DisplayServerKind::Wayland, DesktopEnvironment::Gnome);
         let chain = ordered_backend_candidates(&ctx, BackendChoice::Auto, true);
-        assert_eq!(chain.first(), Some(&BackendKind::WaylandPortal));
+        // DRM scanout capture is preferred when a CRTC is actually lit (zero portal prompt);
+        // otherwise the portal leads. Either way an active desktop must never be hijacked by Xvfb.
+        let first = chain.first().copied();
+        assert!(
+            first == Some(BackendKind::WaylandPortal) || first == Some(BackendKind::DrmKms),
+            "active Wayland desktop must lead with portal or DRM scanout, got {chain:?}"
+        );
         assert!(
             !chain.contains(&BackendKind::Virtual),
             "active Wayland desktop must not silently fall back to virtual-xvfb: {chain:?}"
+        );
+    }
+
+    #[test]
+    fn wayland_chain_keeps_drm_as_zero_prompt_fallback() {
+        // Even with no lit CRTC (headless CI / no monitor), DRM must remain reachable in the chain
+        // so a later hotplug or compositor wake can be captured without a portal dialog.
+        let ctx = sample_ctx(DisplayServerKind::Wayland, DesktopEnvironment::Gnome);
+        let chain = ordered_backend_candidates(&ctx, BackendChoice::Auto, true);
+        assert!(
+            chain.contains(&BackendKind::DrmKms),
+            "DRM must stay in the Wayland fallback chain: {chain:?}"
         );
     }
 

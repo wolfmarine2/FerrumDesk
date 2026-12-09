@@ -4,12 +4,13 @@ use std::fs::{self, File, OpenOptions};
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::ptr;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use fdp_protocol::{
     Capabilities, DisplayInfo, KeyEvent, PixelFormat, PointerButton, PointerMove, PointerScroll,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::backend::drm_kms::uinput::UinputDevice;
 use crate::backend::{CapturedFrame, DesktopBackend};
@@ -167,12 +168,12 @@ impl DrmKmsBackend {
         }
 
         let mut last_err = None;
-        for card_path in cards {
+        for card_path in &cards {
             match OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&card_path)
-                .or_else(|_| OpenOptions::new().read(true).open(&card_path))
+                .open(card_path)
+                .or_else(|_| OpenOptions::new().read(true).open(card_path))
             {
                 Ok(file) => match enumerate_active_crtcs(file.as_raw_fd()) {
                     Ok(crtcs) if !crtcs.is_empty() => {
@@ -206,8 +207,102 @@ impl DrmKmsBackend {
             }
         }
 
+        // Nothing was scanning out. A compositor may have idle-disabled its outputs; ask it to
+        // wake up with one net-zero pointer nudge, then re-enumerate once. Throttled so a truly
+        // monitor-less host does not get nudged on every connection attempt.
+        if try_wake_displays() {
+            for card_path in cards {
+                let Ok(file) = OpenOptions::new().read(true).open(&card_path) else {
+                    continue;
+                };
+                if let Ok(crtcs) = enumerate_active_crtcs(file.as_raw_fd()) {
+                    if !crtcs.is_empty() {
+                        let uinput = UinputDevice::open().ok();
+                        debug!(
+                            "DRM/KMS backend opened {} after display wake with {} active CRTC(s)",
+                            card_path.display(),
+                            crtcs.len()
+                        );
+                        return Ok(Self {
+                            card_file: file,
+                            crtcs,
+                            uinput,
+                        });
+                    }
+                }
+            }
+        }
+
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no usable DRM/KMS device found")))
     }
+}
+
+/// Minimum gap between display-wake attempts; a host with no monitor must not be nudged repeatedly.
+const WAKE_MIN_GAP: Duration = Duration::from_secs(20);
+
+fn try_wake_displays() -> bool {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static LAST_WAKE: Mutex<Option<Instant>> = Mutex::new(None);
+
+    {
+        let Ok(mut last) = LAST_WAKE.lock() else {
+            return false;
+        };
+        if last.is_some_and(|t| t.elapsed() < WAKE_MIN_GAP) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+
+    let Ok(mut dev) = UinputDevice::open() else {
+        debug!("DRM display wake unavailable: cannot open /dev/uinput");
+        return false;
+    };
+    match dev.wake_display() {
+        Ok(()) => {
+            info!("DRM: no output was scanning out; nudged the compositor to wake its displays");
+            // Give the compositor time to re-enable outputs and program a CRTC.
+            std::thread::sleep(Duration::from_millis(600));
+            true
+        }
+        Err(e) => {
+            debug!("DRM display wake failed: {e:#}");
+            false
+        }
+    }
+}
+
+/// Cheap probe: does any DRM card currently scan out an active CRTC we could read?
+///
+/// Used by backend selection to decide whether the zero-prompt DRM path is worth trying first.
+/// A card node may exist (and be readable) while nothing is lit — e.g. no monitor attached or a
+/// compositor that idle-disabled its outputs — in which case DRM capture cannot produce frames.
+pub fn has_active_scanout() -> bool {
+    let Ok(entries) = fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    let mut cards: Vec<_> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("card") && !n.contains('-'))
+        })
+        .map(|e| e.path())
+        .collect();
+    cards.sort();
+    for path in cards {
+        let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+            continue;
+        };
+        if let Ok(crtcs) = enumerate_active_crtcs(file.as_raw_fd()) {
+            if !crtcs.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn enumerate_active_crtcs(fd: libc::c_int) -> Result<Vec<ActiveCrtc>> {

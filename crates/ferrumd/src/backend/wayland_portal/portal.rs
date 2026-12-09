@@ -83,6 +83,30 @@ impl PortalSession {
         let rd_proxy = build_uncached_proxy(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP)?;
         let sc_proxy = build_uncached_proxy(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_SCREEN_CAST)?;
 
+        // When kernel uinput injection is available (root service / `input` group), prefer a
+        // ScreenCast-only session: it supports `restore_token` + `persist_mode`, so the user
+        // approves ONCE and every later connection is prompt-free. The combined RemoteDesktop
+        // session cannot persist that way, which is why it kept re-prompting. Input then comes
+        // from uinput (physical-device semantics, works on the lock screen) instead of the portal.
+        // This mirrors RustDesk's root-service strategy.
+        if crate::backend::wayland_portal::uinput_available() {
+            match Self::open_screencast_only(conn.clone(), rd_proxy.clone(), sc_proxy.clone()) {
+                Ok(session) => {
+                    info!(
+                        "Portal ScreenCast-only session active (restore_token persistence); \
+                         input via kernel uinput"
+                    );
+                    return Ok(session);
+                }
+                Err(sc_err) => {
+                    warn!(
+                        "Portal ScreenCast-only session failed ({sc_err:#}); \
+                         falling back to combined RemoteDesktop session"
+                    );
+                }
+            }
+        }
+
         match Self::open_combined_remote_desktop(conn.clone(), rd_proxy.clone(), sc_proxy.clone()) {
             Ok(session) => Ok(session),
             Err(rd_err) => {

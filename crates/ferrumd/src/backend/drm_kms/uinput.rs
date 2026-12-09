@@ -48,6 +48,7 @@ const SYN_REPORT: u16 = 0;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 const REL_HWHEEL: u16 = 0x06;
+const REL_X: u16 = 0x00;
 const REL_WHEEL: u16 = 0x08;
 const INPUT_PROP_DIRECT: libc::c_int = 0x01;
 
@@ -140,6 +141,7 @@ impl UinputDevice {
             ioctl_int(fd, UI_SET_ABSBIT, ABS_Y as libc::c_int)?;
             ioctl_int(fd, UI_SET_RELBIT, REL_WHEEL as libc::c_int)?;
             ioctl_int(fd, UI_SET_RELBIT, REL_HWHEEL as libc::c_int)?;
+            ioctl_int(fd, UI_SET_RELBIT, REL_X as libc::c_int)?;
 
             for axis in [ABS_X, ABS_Y] {
                 let abs = UinputAbsSetup {
@@ -179,6 +181,11 @@ impl UinputDevice {
                 bail!("UI_DEV_CREATE failed: {}", std::io::Error::last_os_error());
             }
         }
+
+        // A freshly created uinput device is not yet bound by udev/the compositor: events written
+        // before binding are silently dropped, so the first clicks/keystrokes of a session vanish.
+        // Settle before handing the device out (same fix RustDesk measured on real panels).
+        std::thread::sleep(std::time::Duration::from_millis(400));
 
         debug!("created /dev/uinput virtual keyboard + absolute pointer device");
         Ok(Self { file })
@@ -243,6 +250,17 @@ impl UinputDevice {
             };
             self.emit(EV_REL, REL_HWHEEL, steps)?;
         }
+        self.sync()
+    }
+
+    /// Nudge the compositor awake: a +1/-1 relative pointer step is real input activity with zero
+    /// net displacement, so a compositor that idle-disabled its outputs re-enables them and DRM
+    /// scanout capture becomes possible again. Same technique RustDesk uses for its DRM path.
+    pub fn wake_display(&mut self) -> Result<()> {
+        self.emit(EV_REL, REL_X, 1)?;
+        self.sync()?;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        self.emit(EV_REL, REL_X, -1)?;
         self.sync()
     }
 

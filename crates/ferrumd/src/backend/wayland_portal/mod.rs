@@ -20,9 +20,30 @@ use crate::session::SessionContext;
 /// Works seamlessly across GNOME (Mutter), KDE Plasma (KWin), COSMIC, Ubuntu Wayland,
 /// Fedora Wayland, Debian Wayland, and other freedesktop portal compositors with zero
 /// compile-time `libdbus` or `libpipewire` link dependencies.
+/// Kernel uinput injection is usable only when both the creator node and the evdev consumer side
+/// exist. WSL2 exposes `/dev/uinput` but has no `/dev/input/event*`, so it must not be preferred.
+pub(crate) fn uinput_available() -> bool {
+    let evdev_present = std::fs::read_dir("/dev/input")
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("event"))
+            })
+        })
+        .unwrap_or(false);
+    evdev_present
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/uinput")
+            .is_ok()
+}
+
 pub struct WaylandPortalBackend {
     portal: PortalSession,
     receiver: PipeWireReceiver,
+    /// Kernel-level injector used when the portal session is ScreenCast-only (no portal input).
+    uinput: Option<crate::backend::drm_kms::uinput::UinputDevice>,
     last_frame: Option<CapturedFrame>,
     last_clipboard: Option<String>,
 }
@@ -46,9 +67,18 @@ impl WaylandPortalBackend {
             u32::from(crate::config::MAX_FPS),
         )?;
 
+        // ScreenCast-only sessions carry no portal input channel; drive the desktop through
+        // kernel uinput instead (physical-device semantics, lock-screen capable).
+        let uinput = if portal.has_input {
+            None
+        } else {
+            crate::backend::drm_kms::uinput::UinputDevice::open().ok()
+        };
+
         Ok(Self {
             portal,
             receiver,
+            uinput,
             last_frame: None,
             last_clipboard: None,
         })
@@ -98,18 +128,30 @@ impl DesktopBackend for WaylandPortalBackend {
     }
 
     fn inject_pointer_move(&mut self, ev: PointerMove) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.pointer_move(ev);
+        }
         self.portal.notify_pointer_move(ev)
     }
 
     fn inject_pointer_button(&mut self, ev: PointerButton) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.pointer_button(ev);
+        }
         self.portal.notify_pointer_button(ev)
     }
 
     fn inject_pointer_scroll(&mut self, ev: PointerScroll) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.pointer_scroll(ev);
+        }
         self.portal.notify_pointer_scroll(ev)
     }
 
     fn inject_key(&mut self, ev: KeyEvent) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.key_event(ev);
+        }
         self.portal.notify_key(ev)
     }
 

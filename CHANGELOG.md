@@ -2,6 +2,19 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.8] - 2026-12-09
+
+### Changed
+- **Zero-Prompt Wayland Capture: DRM Scanout First** (technique validated against RustDesk & CrossDesk sources):
+  - On Wayland, `ferrumd` now tries **DRM/KMS scanout capture before the portal** whenever a CRTC is actually lit. Reading the scanout requires no user authorization and also works on the **lock screen** — this is how RustDesk (`libdrmtap`) and CrossDesk (`drmModeGetFB` + mmap) avoid the portal dialog. The portal remains the fallback for unprivileged sessions or when nothing is scanning out.
+  - New `drm_kms::has_active_scanout()` probe distinguishes "DRM node exists" from "something is actually lit", so the zero-prompt path is only preferred when it can produce frames.
+- **Portal ScreenCast-Only + Persistent Authorization**:
+  - When kernel uinput injection is available, `ferrumd` now prefers a **ScreenCast-only** portal session, which supports `restore_token` + `persist_mode`: the user approves **once** and every later connection is prompt-free. Input is delivered through uinput (physical-device semantics, lock-screen capable) instead of the portal's input channel. The combined `RemoteDesktop` session — which cannot persist authorization — is now only a fallback. This mirrors RustDesk's root-service strategy and removes the repeated Wayland authorization prompts.
+
+### Fixed
+- **Lost First Input Events After Connecting**: a freshly created `/dev/uinput` device is not yet bound by udev/the compositor, so events written immediately were silently dropped. The device now settles for 400 ms before use (the same delay RustDesk measured on real panels).
+- **Idle-Disabled Outputs Could Not Be Captured**: when a compositor powers down its outputs there is no scanout to read. `ferrumd` now nudges it awake with one net-zero relative pointer step (+1/−1) and re-enumerates CRTCs, throttled to once per 20 s so a genuinely monitor-less host is not nudged repeatedly.
+
 ## [0.1.7] - 2026-12-09
 
 ### Added
