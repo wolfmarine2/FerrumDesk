@@ -295,7 +295,9 @@ where
                                     ) {
                                         Ok(enc) => h264_encoder = Some(enc),
                                         Err(e) => {
-                                            warn!("H.264 init failed, falling back to tiles: {e:#}");
+                                            warn!(
+                                                "H.264 init failed, falling back to tiles: {e:#}"
+                                            );
                                             use_h264 = false;
                                         }
                                     }
@@ -311,8 +313,7 @@ where
                                         force_keyframe,
                                     ) {
                                         Ok(packet) => {
-                                            let encode_us =
-                                                enc_start.elapsed().as_micros() as u64;
+                                            let encode_us = enc_start.elapsed().as_micros() as u64;
                                             frame_id += 1;
                                             force_keyframe = false;
                                             last_frame_sent_at = Instant::now();
@@ -364,8 +365,7 @@ where
                                     force_keyframe,
                                 ) {
                                     Ok((tiles, full_frame, summary)) => {
-                                        let encode_us =
-                                            enc_start.elapsed().as_micros() as u64;
+                                        let encode_us = enc_start.elapsed().as_micros() as u64;
                                         if !tiles.is_empty() || full_frame {
                                             frame_id += 1;
                                             force_keyframe = false;

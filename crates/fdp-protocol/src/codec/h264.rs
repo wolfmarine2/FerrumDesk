@@ -30,7 +30,7 @@ pub struct H264Encoder {
 
 impl H264Encoder {
     pub fn new(width: u16, height: u16, quality: u8, fps: u16) -> Result<Self> {
-        if width % 2 != 0 || height % 2 != 0 {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(ProtocolError::InvalidParameter(format!(
                 "H.264 I420 requires even dimensions, got {width}x{height}"
             )));
@@ -65,7 +65,14 @@ impl H264Encoder {
         format: PixelFormat,
         force_idr: bool,
     ) -> Result<EncodedVideoFrame> {
-        bgra_to_i420(pixels, stride_bytes, self.width, self.height, format, &mut self.yuv);
+        bgra_to_i420(
+            pixels,
+            stride_bytes,
+            self.width,
+            self.height,
+            format,
+            &mut self.yuv,
+        );
         if force_idr || self.needs_idr {
             self.inner.request_keyframe();
             self.needs_idr = false;
@@ -120,15 +127,20 @@ impl H264Decoder {
 
     /// Decode one access unit. The returned RGBA buffer is valid until the next call.
     pub fn decode(&mut self, access_unit: &[u8]) -> Result<Option<(u16, u16, &[u8])>> {
-        let frame = self.inner.decode(access_unit).map_err(|e| ProtocolError::Codec {
-            codec: "h264",
-            detail: format!("decode failed: {e:?}"),
-        })?;
+        let frame = self
+            .inner
+            .decode(access_unit)
+            .map_err(|e| ProtocolError::Codec {
+                codec: "h264",
+                detail: format!("decode failed: {e:?}"),
+            })?;
         let Some(frame) = frame else {
             return Ok(None);
         };
-        let width = u16::try_from(frame.width).map_err(|_| ProtocolError::InvalidParameter("H.264 width overflow".into()))?;
-        let height = u16::try_from(frame.height).map_err(|_| ProtocolError::InvalidParameter("H.264 height overflow".into()))?;
+        let width = u16::try_from(frame.width)
+            .map_err(|_| ProtocolError::InvalidParameter("H.264 width overflow".into()))?;
+        let height = u16::try_from(frame.height)
+            .map_err(|_| ProtocolError::InvalidParameter("H.264 height overflow".into()))?;
         i420_to_rgba(&frame, &mut self.rgba);
         Ok(Some((width, height, &self.rgba)))
     }
@@ -142,8 +154,7 @@ fn quality_to_qp(quality: u8) -> u8 {
 fn target_bitrate(width: usize, height: usize, quality: u8, fps: u16) -> u32 {
     let pixels_per_second = width as u64 * height as u64 * u64::from(fps.max(1));
     let quality_scale = 0.5 + f64::from(quality) / 100.0;
-    (pixels_per_second as f64 * 0.075 * quality_scale)
-        .clamp(400_000.0, 80_000_000.0) as u32
+    (pixels_per_second as f64 * 0.075 * quality_scale).clamp(400_000.0, 80_000_000.0) as u32
 }
 
 fn bgra_to_i420(
@@ -190,15 +201,15 @@ fn rgb_at(row: &[u8], x: usize, format: PixelFormat) -> (i32, i32, i32) {
 }
 
 fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
-    (16 + (66 * r + 129 * g + 25 * b + 128 >> 8)).clamp(0, 255) as u8
+    (16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)).clamp(0, 255) as u8
 }
 
 fn rgb_to_u(r: i32, g: i32, b: i32) -> i32 {
-    128 + (-38 * r - 74 * g + 112 * b + 128 >> 8)
+    128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)
 }
 
 fn rgb_to_v(r: i32, g: i32, b: i32) -> i32 {
-    128 + (112 * r - 94 * g - 18 * b + 128 >> 8)
+    128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)
 }
 
 fn i420_to_rgba(frame: &YuvFrame, out: &mut Vec<u8>) {
@@ -269,7 +280,9 @@ mod tests {
         let mut decoder = H264Decoder::new();
         for i in 0..4u8 {
             let pixels = gradient(w, h, i);
-            let packet = encoder.encode(&pixels, usize::from(w) * 4, PixelFormat::Bgrx8888, false).unwrap();
+            let packet = encoder
+                .encode(&pixels, usize::from(w) * 4, PixelFormat::Bgrx8888, false)
+                .unwrap();
             assert!(!packet.data.is_empty());
             assert_eq!(packet.keyframe, i == 0);
             let decoded = decoder.decode(&packet.data).unwrap().unwrap();
@@ -277,7 +290,14 @@ mod tests {
             assert_eq!(decoded.2.len(), usize::from(w) * usize::from(h) * 4);
         }
         encoder.request_keyframe();
-        let packet = encoder.encode(&gradient(w, h, 9), usize::from(w) * 4, PixelFormat::Bgrx8888, true).unwrap();
+        let packet = encoder
+            .encode(
+                &gradient(w, h, 9),
+                usize::from(w) * 4,
+                PixelFormat::Bgrx8888,
+                true,
+            )
+            .unwrap();
         assert!(packet.keyframe);
         assert!(decoder.decode(&packet.data).unwrap().is_some());
     }

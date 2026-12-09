@@ -153,16 +153,15 @@ impl HybridTileEncoder {
                 Some((idx, hash, x, y, tw, th, buf))
             })
             .map(|(idx, hash, x, y, tw, th, buf)| {
-                let encoded = encode_tile_standalone(&buf, tw, th, config).map(|(codec, data)| {
-                    EncodedTile {
+                let encoded =
+                    encode_tile_standalone(&buf, tw, th, config).map(|(codec, data)| EncodedTile {
                         x,
                         y,
                         width: tw,
                         height: th,
                         codec,
                         data,
-                    }
-                });
+                    });
                 (idx, hash, encoded)
             })
             .collect();
@@ -229,7 +228,10 @@ fn encode_tile_standalone(
     }
     if allows(CodecId::Zstd) && (config.prefer_zstd || unique_colors <= 24) {
         if let Ok(zstd_bytes) = zstd::bulk::compress(raw, 1) {
-            if best.as_ref().is_none_or(|(_, b)| zstd_bytes.len() < b.len()) {
+            if best
+                .as_ref()
+                .is_none_or(|(_, b)| zstd_bytes.len() < b.len())
+            {
                 best = Some((CodecId::Zstd, zstd_bytes));
             }
         }
