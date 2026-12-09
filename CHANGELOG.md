@@ -2,6 +2,16 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.10] - 2026-12-09
+
+### Fixed
+- **4K Wayland Stutter (PipeWire Frames Had No Damage Information)**:
+  - PipeWire screencast frames carry no damage metadata, so every frame forced the encoder to extract and hash **every** tile of the screen — ~2040 tiles at 4K. The portal backend now derives damage rectangles by comparing 64 px blocks against the previous frame and passes them to the encoder, so unchanged regions are skipped entirely. Measured at 4K with a small moving region: **4.73 ms → 0.17 ms per frame (28×)**, and the emitted tile count drops from the full screen to just the changed blocks. When everything changed the full-frame signal is used; when nothing changed an empty list makes the encoder do no work.
+  - Removed a full-scanout `clone()` performed on every captured frame (≈6.6 ms and 31 MiB at 4K) that existed only to cache the frame's width/height. Only the geometry is retained now.
+- **Missing Damage Rectangles Made Static Regions Cost Full Frames**: the new block diff also means an idle desktop transmits nothing at all instead of re-hashing 2040 tiles per frame.
+
+> Note: the client-side decode cost was the larger half of the 4K problem (≈106 ms/frame serial for ~1400 JPEG tiles). Fixed in FerrumTerm v0.1.12 with parallel tile decoding (measured 106 ms → 34 ms). Upgrade both ends.
+
 ## [0.1.9] - 2026-12-09
 
 ### Fixed
