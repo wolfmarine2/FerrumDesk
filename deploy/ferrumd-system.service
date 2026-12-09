@@ -1,0 +1,22 @@
+[Unit]
+Description=FerrumDesk System Service (real desktop capture, zero portal prompts)
+Documentation=https://github.com/wolfmarine2/FerrumDesk
+After=display-manager.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Root system service: attaches to the REAL logged-in X11 desktop session (same pixels as the
+# physical monitor), injects input via kernel /dev/uinput (works on the lock screen).
+# No Xvfb, no separate virtual desktop, no Wayland portal authorization dialog.
+ExecStart=/usr/local/bin/ferrumd --listen 0.0.0.0:14900 --backend x11 --fps 165 --auth-token-file /etc/ferrumd/token
+Restart=on-failure
+RestartSec=3
+Environment=FERRUMD_LOG=info
+# Auto-discovery finds the active desktop user's DISPLAY/XAUTHORITY even from a bare system unit.
+# Restrict to LAN/VPN as needed; the BLAKE3 token is mandatory for this exposed listener.
+AmbientCapabilities=CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+
+[Install]
+WantedBy=multi-user.target

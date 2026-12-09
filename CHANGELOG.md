@@ -2,6 +2,15 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.7] - 2026-12-09
+
+### Added
+- **System-Service Mode: Real Desktop Direct Control (Zero Portal Prompts)**:
+  - New `deploy/ferrumd-system.service` root systemd unit + `docs/SYSTEM_SERVICE.md`: attaches to the **real logged-in Xorg session** (pixel-identical to the physical monitor), no Xvfb, no separate virtual desktop, no Wayland portal dialog. Requires an X11 (Xorg) login session — the same GNOME/Ubuntu desktop, selected via the login-screen gear ("Ubuntu on Xorg").
+  - X11 backend now prefers kernel `/dev/uinput` injection when evdev consumers exist (`/dev/input/event*`): physical-device semantics and **lock-screen input capability**, like RustDesk/ToDesk. Automatically falls back to XTest where evdev is absent (e.g. WSL2).
+  - New `--auth-token-file <PATH>`: reads the BLAKE3 secret from a root-only file so it never appears in `ps` output (used by the system unit).
+  - Verified end-to-end: root ferrumd captured a real Xorg session (`x11-shm`) and FDP keyboard injection typed into a live application (`REAL_SESSION_KEYBOARD_OK`).
+
 ## [0.1.6] - 2026-12-09
 
 ### Fixed

@@ -21,6 +21,9 @@ pub struct X11Backend {
     conn: RustConnection,
     capturer: Option<X11Capturer>,
     input: X11InputInjector,
+    /// Kernel-level `/dev/uinput` injector (root/system-service mode): works on the lock screen
+    /// and independently of XTest, exactly like a physical keyboard/mouse.
+    uinput: Option<crate::backend::drm_kms::uinput::UinputDevice>,
     clipboard: X11Clipboard,
     cached_displays: Vec<DisplayInfo>,
 }
@@ -41,11 +44,33 @@ impl X11Backend {
         }
 
         let input = X11InputInjector::init(&conn, capturer.root)?;
+        // Kernel uinput is only preferred when the evdev consumer side exists (real Linux with
+        // /dev/input/event*). WSL2 exposes /dev/uinput but has no evdev handlers, so XTest must
+        // remain the injector there. On real hardware uinput gives physical-device semantics
+        // and lock-screen capability.
+        let evdev_present = std::path::Path::new("/dev/input")
+            .read_dir()
+            .map(|mut d| {
+                d.any(|e| {
+                    e.ok().is_some_and(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with("event"))
+                    })
+                })
+            })
+            .unwrap_or(false);
+        let uinput = if evdev_present {
+            crate::backend::drm_kms::uinput::UinputDevice::open().ok()
+        } else {
+            None
+        };
 
         Ok(Self {
             conn,
             capturer: Some(capturer),
             input,
+            uinput,
             clipboard: X11Clipboard::new(),
             cached_displays,
         })
@@ -132,19 +157,31 @@ impl DesktopBackend for X11Backend {
     }
 
     fn inject_pointer_move(&mut self, ev: PointerMove) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.pointer_move(ev);
+        }
         self.input
             .pointer_move(&self.conn, ev, &self.cached_displays)
     }
 
     fn inject_pointer_button(&mut self, ev: PointerButton) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.pointer_button(ev);
+        }
         self.input.pointer_button(&self.conn, ev)
     }
 
     fn inject_pointer_scroll(&mut self, ev: PointerScroll) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.pointer_scroll(ev);
+        }
         self.input.pointer_scroll(&self.conn, ev)
     }
 
     fn inject_key(&mut self, ev: KeyEvent) -> Result<()> {
+        if let Some(ref mut u) = self.uinput {
+            return u.key_event(ev);
+        }
         self.input.key_event(&self.conn, ev)
     }
 

@@ -132,6 +132,11 @@ pub struct CliArgs {
     #[arg(long, env = "FERRUMD_AUTH_TOKEN")]
     pub auth_token: Option<String>,
 
+    /// Read the BLAKE3 auth token from a file (e.g. /etc/ferrumd/token) instead of the command
+    /// line, so the secret never appears in `ps` output. Takes precedence over --auth-token.
+    #[arg(long, value_name = "PATH")]
+    pub auth_token_file: Option<PathBuf>,
+
     /// Exit automatically after this many seconds with no active client (0 = never).
     #[arg(long, default_value_t = 0)]
     pub idle_timeout: u64,

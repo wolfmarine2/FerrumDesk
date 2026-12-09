@@ -20,7 +20,21 @@ use crate::session::probe::run_probe;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = CliArgs::parse();
+    let mut args = CliArgs::parse();
+
+    // Resolve --auth-token-file before any session starts so the secret never hits `ps`.
+    if let Some(ref path) = args.auth_token_file {
+        match std::fs::read_to_string(path) {
+            Ok(token) => {
+                let token = token.trim().to_string();
+                if token.is_empty() {
+                    bail!("auth token file {} is empty", path.display());
+                }
+                args.auth_token = Some(token);
+            }
+            Err(e) => bail!("failed to read auth token file {}: {e}", path.display()),
+        }
+    }
 
     // Route all diagnostic logging strictly to stderr so stdout stays 100% clean for
     // `--stdio` binary FDP framing and `--probe --json` structured output.
