@@ -273,11 +273,13 @@ fn try_wake_displays() -> bool {
     }
 }
 
-/// Cheap probe: does any DRM card currently scan out an active CRTC we could read?
+/// Cheap probe: can we actually READ a scanout framebuffer right now?
 ///
-/// Used by backend selection to decide whether the zero-prompt DRM path is worth trying first.
-/// A card node may exist (and be readable) while nothing is lit — e.g. no monitor attached or a
-/// compositor that idle-disabled its outputs — in which case DRM capture cannot produce frames.
+/// Enumerating an active CRTC is NOT enough: `DRM_IOCTL_MODE_GETFB` additionally requires
+/// CAP_SYS_ADMIN or DRM master. A running GNOME/KDE compositor holds master, so an unprivileged
+/// (or even logind-ACL-readable) node enumerates CRTCs fine yet every capture fails — the session
+/// would stream zero frames. This probe therefore performs the real `GETFB` on the first active
+/// CRTC and only reports true when the framebuffer handle is genuinely obtainable.
 pub fn has_active_scanout() -> bool {
     let Ok(entries) = fs::read_dir("/dev/dri") else {
         return false;
@@ -296,10 +298,43 @@ pub fn has_active_scanout() -> bool {
         let Ok(file) = OpenOptions::new().read(true).open(&path) else {
             continue;
         };
-        if let Ok(crtcs) = enumerate_active_crtcs(file.as_raw_fd()) {
-            if !crtcs.is_empty() {
-                return true;
+        let fd = file.as_raw_fd();
+        let Ok(crtcs) = enumerate_active_crtcs(fd) else {
+            continue;
+        };
+        let Some(first) = crtcs.first() else {
+            continue;
+        };
+        let mut crtc = DrmModeCrtc {
+            crtc_id: first.crtc_id,
+            ..Default::default()
+        };
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC as _, &mut crtc) } < 0
+            || crtc.fb_id == 0
+        {
+            continue;
+        }
+        let mut fb = DrmModeFbCmd {
+            fb_id: crtc.fb_id,
+            ..Default::default()
+        };
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETFB as _, &mut fb) } < 0 {
+            debug!(
+                "DRM probe: {} has an active CRTC but GETFB is denied ({}); a compositor holds DRM master",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+            continue;
+        }
+        if fb.handle != 0 {
+            let close_cmd = DrmGemClose {
+                handle: fb.handle,
+                pad: 0,
+            };
+            unsafe {
+                let _ = libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &close_cmd);
             }
+            return true;
         }
     }
     false

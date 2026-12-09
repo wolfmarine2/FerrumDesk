@@ -23,6 +23,9 @@ use crate::config::{CliArgs, MAX_FPS};
 use crate::metrics::MetricsTracker;
 use crate::session::SessionContext;
 
+/// Consecutive capture failures before abandoning a backend that opened but cannot deliver frames.
+const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 20;
+
 /// Commands dispatched from the async FDP reader task into the synchronous desktop backend thread.
 enum BackendCommand {
     PointerMove(PointerMove),
@@ -181,6 +184,7 @@ where
                 std::sync::mpsc::Receiver<anyhow::Result<Option<String>>>,
             > = None;
             let mut next_frame_at = Instant::now();
+            let mut consecutive_capture_errors = 0u32;
 
             while !stop_worker.load(Ordering::Relaxed) {
                 // Pointer motion is a latest-value stream. Collapse motion queued during an
@@ -281,6 +285,7 @@ where
                         Ok(Some(captured)) => {
                             got_frame = true;
                             let capture_us = cap_start.elapsed().as_micros() as u64;
+                            consecutive_capture_errors = 0;
                             let enc_start = Instant::now();
 
                             // H.264 whole-frame path when negotiated; tile fallback on any error.
@@ -407,7 +412,61 @@ where
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            warn!("capture_frame error: {e:#}");
+                            consecutive_capture_errors += 1;
+                            warn!(
+                                "capture_frame error ({consecutive_capture_errors}/{}): {e:#}",
+                                MAX_CONSECUTIVE_CAPTURE_ERRORS
+                            );
+                            // A backend that opened but can never deliver a frame (e.g. DRM/KMS
+                            // while a compositor holds DRM master) must not be retried forever:
+                            // that streams zero frames for the whole session. Try the next
+                            // candidate in the chain instead.
+                            if consecutive_capture_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                                match crate::backend::open_fallback_backend(
+                                    &ctx_worker,
+                                    &args_worker,
+                                    backend.name(),
+                                ) {
+                                    Ok(Some((next, note))) => {
+                                        warn!(
+                                            "backend '{}' produced no frames; switching to '{}' ({note})",
+                                            backend.name(),
+                                            next.name()
+                                        );
+                                        let _ = worker_tx.try_send(FdpMessage::ErrorNotice(
+                                            ErrorNotice {
+                                                code: 101,
+                                                fatal: false,
+                                                message: format!(
+                                                    "捕获后端 {} 无法出帧，已自动切换到 {}：{note}",
+                                                    backend.name(),
+                                                    next.name()
+                                                ),
+                                            },
+                                        ));
+                                        backend = next;
+                                        encoder.invalidate();
+                                        force_keyframe = true;
+                                        consecutive_capture_errors = 0;
+                                        if let Ok(displays) = backend.displays() {
+                                            let _ = worker_tx.try_send(
+                                                FdpMessage::DisplayTopology(DisplayTopology {
+                                                    displays,
+                                                    active_display_id,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        consecutive_capture_errors = 0;
+                                        debug!("no alternative capture backend available");
+                                    }
+                                    Err(e2) => {
+                                        consecutive_capture_errors = 0;
+                                        warn!("capture backend fallback failed: {e2:#}");
+                                    }
+                                }
+                            }
                             std::thread::sleep(Duration::from_millis(5));
                             next_frame_at = Instant::now();
                         }

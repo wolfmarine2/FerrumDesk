@@ -285,6 +285,58 @@ pub fn open_best_backend(
     )
 }
 
+/// Open an alternative backend after the current one opened but could not deliver frames.
+///
+/// `failed_name` is the concrete backend label (e.g. `drm-kms`); every candidate producing that
+/// same label is skipped so we never re-select the broken path. Returns `Ok(None)` when the chain
+/// offers no different backend. An explicit `--backend` pin is honoured: no silent switching.
+pub fn open_fallback_backend(
+    ctx: &SessionContext,
+    args: &CliArgs,
+    failed_name: &str,
+) -> Result<Option<(Box<dyn DesktopBackend>, String)>> {
+    if args.effective_backend() != BackendChoice::Auto {
+        return Ok(None);
+    }
+    ctx.apply_to_process_env();
+    let chain = ordered_backend_candidates(ctx, BackendChoice::Auto, args.fallback_virtual);
+    let mut errors = Vec::new();
+    for kind in chain {
+        if kind.as_str() == failed_name || matches!(kind, BackendKind::DrmKms) && failed_name == "drm-kms" {
+            continue;
+        }
+        let attempt: Result<Box<dyn DesktopBackend>> = match kind {
+            BackendKind::X11 => x11::X11Backend::connect_checked(ctx.display.as_deref(), false)
+                .map(|b| Box::new(b) as Box<dyn DesktopBackend>),
+            BackendKind::WaylandWlr => wayland_wlr::WaylandWlrBackend::connect(ctx)
+                .map(|b| Box::new(b) as Box<dyn DesktopBackend>),
+            BackendKind::WaylandPortal => wayland_portal::WaylandPortalBackend::connect(ctx)
+                .map(|b| Box::new(b) as Box<dyn DesktopBackend>),
+            BackendKind::DrmKms => {
+                drm_kms::DrmKmsBackend::open().map(|b| Box::new(b) as Box<dyn DesktopBackend>)
+            }
+            BackendKind::Virtual => virtual_session::VirtualSessionBackend::launch(args)
+                .map(|b| Box::new(b) as Box<dyn DesktopBackend>),
+        };
+        match attempt {
+            Ok(backend) => {
+                if backend.name() == failed_name {
+                    continue;
+                }
+                let name = backend.name().to_string();
+                info!("fallback capture backend '{name}' initialized");
+                return Ok(Some((backend, format!("原后端 {failed_name} 持续无法出帧"))));
+            }
+            Err(err) => errors.push(format!("{}: {err:#}", kind.as_str())),
+        }
+    }
+    if errors.is_empty() {
+        Ok(None)
+    } else {
+        bail!("所有替代捕获后端均失败:\n  - {}", errors.join("\n  - "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

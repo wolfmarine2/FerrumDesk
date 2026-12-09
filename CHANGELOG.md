@@ -2,6 +2,15 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.9] - 2026-12-09
+
+### Fixed
+- **Zero-Frame Session When a Compositor Holds DRM Master (regression from v0.1.8)**:
+  - v0.1.8 preferred DRM/KMS whenever an active CRTC could be *enumerated*. But `DRM_IOCTL_MODE_GETFB` additionally requires CAP_SYS_ADMIN or DRM master, which a running GNOME/KDE compositor holds: the node opens, one CRTC enumerates, and **every capture then fails** — the session streamed no frames at all and users had to pin `--backend wayland-portal` manually.
+  - `has_active_scanout()` now performs the real `GETFB` (and releases the handle) instead of trusting enumeration, so the zero-prompt DRM path is only preferred when a framebuffer is genuinely obtainable. On a normal desktop the chain now leads with the portal again — **no manual backend pin needed**.
+- **Runtime Capture Fallback (no more infinite retry of a broken backend)**:
+  - A backend that initializes but repeatedly fails `capture_frame` is now abandoned after 20 consecutive errors and replaced by the next viable candidate, with a non-fatal `ErrorNotice` sent to the client and a refreshed display topology. Previously the server logged a warning and retried the same failing backend every 5 ms for the entire session. An explicit `--backend` pin is still honoured (no silent switching).
+
 ## [0.1.8] - 2026-12-09
 
 ### Changed
