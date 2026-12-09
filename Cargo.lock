@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "fdp-client"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "fdp-protocol"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "blake3",
  "bytes",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "ferrumd"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -438,6 +438,7 @@ dependencies = [
  "fdp-protocol",
  "libc",
  "libloading",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror",

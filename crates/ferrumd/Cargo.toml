@@ -19,6 +19,7 @@ dirs.workspace = true
 fdp-protocol.workspace = true
 libc.workspace = true
 libloading.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

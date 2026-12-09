@@ -82,6 +82,11 @@ pub trait DesktopBackend: Send {
     /// Returns `Ok(None)` if no new frame is ready yet (e.g. non-blocking PipeWire/Wayland poll).
     fn capture_frame(&mut self, display_id: Option<u32>) -> Result<Option<CapturedFrame>>;
 
+    /// Hand a frame back once it has been encoded. Backends that copy every frame into a fresh
+    /// buffer reuse it for the next capture instead of allocating again (a 4K frame is 31 MiB);
+    /// the default simply drops it.
+    fn recycle_frame(&mut self, _frame: CapturedFrame) {}
+
     /// Block up to `timeout` waiting for the backend to produce a new frame.
     ///
     /// Event-driven backends (such as Wayland PipeWire) override this with a condition variable
@@ -302,7 +307,9 @@ pub fn open_fallback_backend(
     let chain = ordered_backend_candidates(ctx, BackendChoice::Auto, args.fallback_virtual);
     let mut errors = Vec::new();
     for kind in chain {
-        if kind.as_str() == failed_name || matches!(kind, BackendKind::DrmKms) && failed_name == "drm-kms" {
+        if kind.as_str() == failed_name
+            || matches!(kind, BackendKind::DrmKms) && failed_name == "drm-kms"
+        {
             continue;
         }
         let attempt: Result<Box<dyn DesktopBackend>> = match kind {
@@ -325,7 +332,10 @@ pub fn open_fallback_backend(
                 }
                 let name = backend.name().to_string();
                 info!("fallback capture backend '{name}' initialized");
-                return Ok(Some((backend, format!("原后端 {failed_name} 持续无法出帧"))));
+                return Ok(Some((
+                    backend,
+                    format!("原后端 {failed_name} 持续无法出帧"),
+                )));
             }
             Err(err) => errors.push(format!("{}: {err:#}", kind.as_str())),
         }

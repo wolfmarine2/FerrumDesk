@@ -3,13 +3,15 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use crate::video::EncoderChoice;
+
 /// Maximum supported FDP frame rate (covers 144 / 160 / 165 Hz high-refresh monitors).
 pub const MAX_FPS: u16 = 165;
 
 /// Video streaming mode selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum VideoMode {
-    /// Whole-frame H.264 via OpenH264 (default): high frame rate on large displays.
+    /// Whole-frame H.264 (default): high frame rate on large displays.
     H264,
     /// Tile streaming (SolidFill/QOI/LZ4/JPEG): pixel-perfect text, minimal bandwidth.
     Tiles,
@@ -111,11 +113,23 @@ pub struct CliArgs {
     #[arg(long, default_value_t = MAX_FPS)]
     pub fps: u16,
 
-    /// Video codec mode: `h264` (default) streams whole frames through OpenH264 for high frame
-    /// rates on large displays; `tiles` keeps the pixel-perfect tile path (crisp text, lowest
-    /// bandwidth) at the cost of lower frame rates on 4K screens.
+    /// Video codec mode: `h264` (default) streams whole frames through the best H.264 encoder
+    /// on the host for high frame rates on large displays; `tiles` keeps the pixel-perfect tile
+    /// path (crisp text, lowest bandwidth) at the cost of lower frame rates on 4K screens.
     #[arg(long, value_enum, default_value_t = VideoMode::H264)]
     pub video: VideoMode,
+
+    /// H.264 encoder backend for `--video h264`. `auto` prefers hardware encoding through the
+    /// system's FFmpeg libraries (NVIDIA NVENC, then VA-API on Intel/AMD), falls back to
+    /// libx264 and finally to the built-in OpenH264. Pin one to bypass probing, e.g. on a host
+    /// where a GPU encoder misbehaves.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = EncoderChoice::Auto,
+        env = "FERRUMD_VIDEO_ENCODER"
+    )]
+    pub video_encoder: EncoderChoice,
 
     /// Initial lossy JPEG quality for high-entropy photo/video tiles (10..=100; >=95 forces lossless).
     #[arg(long, default_value_t = 82)]

@@ -2,6 +2,38 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.12] - 2026-12-09
+
+### Added
+- **GPU Hardware H.264 Encoding (NVENC / VA-API), Picked Automatically**:
+  - `--video h264` now selects the encoder the way RustDesk and CrossDesk do, GPU first: **`h264_nvenc`** (NVIDIA) → **`h264_vaapi`** (Intel / AMD) → **`libx264`** → the built-in **OpenH264**. On NVENC/VA-API a 4K frame costs single-digit milliseconds, where every software encoder spends 20–40 ms — more than the whole 16.6 ms budget of 60 FPS.
+  - NVENC is fed the captured BGR frames directly (no colour conversion on the CPU); VA-API gets I420 converted on all cores and uploaded to the GPU.
+  - FFmpeg (`libavcodec` / `libavutil`) is `dlopen`ed at runtime exactly like PipeWire, so the binary **still has zero link-time dependencies** and supports FFmpeg 4.4 → 8.x (Ubuntu 22.04 through 25.04+). A host without FFmpeg simply uses OpenH264 with the same binary.
+  - No FFmpeg struct layout is assumed blindly: settings go through AVOptions, the few fields without an option come from per-version tables verified against the release headers, and the table is checked at runtime against the loaded library. An unknown ABI refuses the hardware path instead of guessing.
+  - `--video-encoder auto|nvenc|vaapi|libx264|openh264` (or `FERRUMD_VIDEO_ENCODER`) pins one encoder. `ferrumd --probe` opens every encoder for real — 4K60, then 1080p60 — and prints which work and why the others do not.
+  - The session notice and `ServerStats.encoder_name` report the encoder in use; FerrumTerm's status bar shows it (e.g. "NVENC 硬件编码").
+  - `H264Decoder::decode_into` decodes straight into a buffer the caller owns, so a client can hand decoded frames to its GPU upload without copying them.
+
+### Measured end-to-end (8 vCPU host without a GPU — software encoders only)
+Animated desktop on Xvfb, X11 backend, `fdp-cli bench --fps 60`, 10 s per run. `libx264` uses all cores and wins at every size, which is why it stays ahead of OpenH264 in the fallback order; the remaining gap to 60 FPS at 4K is the encoder plus the 16 ms software X11 capture of a 31 MiB frame, both of which hardware encoding and a compositor capture path (PipeWire / DMA-BUF) remove.
+
+| Resolution | OpenH264 | libx264 |
+| :--- | :--- | :--- |
+| 1920×1080 | 52.6 FPS (encode 13.7 ms) | **58.0 FPS** (encode 9.4 ms) |
+| 2560×1440 | 29.0 FPS (encode 23.5 ms) | **41.8 FPS** (encode 11.3 ms) |
+| 3840×2160 | 11.6 FPS (encode 65.0 ms) | **25.2 FPS** (encode 18.8 ms) |
+
+### Fixed
+- **Decoded Video Was Displaced (Client Decoder Ignored Row Strides)**: OpenH264's decoder pads every picture — its stride is width + 64 at every resolution — but the I420→RGBA conversion read the planes as tightly packed rows. Each output row drifted into its neighbours and luma no longer lined up with chroma, so every H.264 picture was scrambled while still reporting the right dimensions (which is all the old test checked). The conversion now uses the strides the decoder reports, verified by a pixel-accuracy regression test at four resolutions.
+- **H.264 Encoder Kept the Old Size After a Resolution Change**: an encoder is fixed to one geometry; it is now reopened (with a keyframe) whenever the captured size changes, instead of encoding a buffer it no longer matched.
+- **`ferrumd` Ignored SIGTERM While a Session Was Running**: the shutdown signal was only listened for while waiting for a connection, so `kill` and `systemctl stop` had no effect for as long as a client was connected (and since the signal was consumed, for good). The handlers are now registered once for the process lifetime; a regression test signals a streaming server and waits for it to exit.
+
+### Improved
+- **A Failing Encoder Demotes Once, Not Every Frame**: a hardware or x264 encoder that fails mid-stream hands the session over to OpenH264, then to tiles — it is no longer re-probed on every frame.
+- **Capture No Longer Copies Each 4K Frame Twice**: PipeWire frames are copied into recycled buffers and the frame handed to the encoder is returned to the pool afterwards, removing two 31 MiB allocations + copies per frame.
+
+> Pair with **FerrumTerm v0.1.14** for the decoder fix and the encoder badge. On an NVIDIA host, install the proprietary driver (it provides `libnvidia-encode.so.1`) and the distro's FFmpeg runtime libraries, then run `./ferrumd --probe` to confirm NVENC opens at 4K60.
+
 ## [0.1.11] - 2026-12-09
 
 ### Changed

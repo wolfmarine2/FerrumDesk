@@ -39,7 +39,11 @@ Upload the single self-contained `ferrumd` binary over SSH to `/tmp/ferrumd` and
   - **`SolidFill`** (4 bytes for uniform background/terminal tiles).
   - **Lossless UI/Text (`QOI` / `LZ4` / `Zstd`)** for razor-sharp fonts in terminals and editors.
   - **Adaptive `JPEG`** for high-entropy photos, wallpapers, and video regions.
-  - **Reserved Codec Slots (`H264`, `Vp8`, `Av1`, `Hevc`)** for future hardware/software video stream plugins.
+- **Whole-Frame H.264 Video with GPU Encoding** *(default video mode, `--video h264`)*:
+  - The encoder is picked per host, GPU first, the same way RustDesk / CrossDesk do it: **`h264_nvenc`** (NVIDIA — takes BGR frames directly, so no colour conversion on the CPU), **`h264_vaapi`** (Intel / AMD), **`libx264`**, and finally the built-in **OpenH264**, which works anywhere. `--video tiles` keeps the pixel-perfect tile path.
+  - FFmpeg is `dlopen`ed at runtime just like PipeWire (FFmpeg 4.4 → 8.x), so the binary keeps **zero link-time dependencies**: on a host without FFmpeg it simply uses OpenH264.
+  - `--video-encoder auto|nvenc|vaapi|libx264|openh264` pins one encoder, and `ferrumd --probe` actually opens every encoder and reports which ones work at 4K60 — with the reason for the ones that do not.
+  - Requirements for GPU encoding: the vendor driver (NVIDIA: `libnvidia-encode.so.1` from the proprietary driver; Intel / AMD: a VA-API driver plus `/dev/dri/renderD*`) and the distro's FFmpeg runtime libraries (`libavcodec` / `libavutil`).
 - **Windows ↔ Linux Key Fidelity**: Built-in `Win32 VK_*` ↔ `X11 KeySym` ↔ `Linux evdev` translation table in `fdp-protocol::keysym`, plus UTF-8 `TextInput` for CJK IME input and bidirectional clipboard sync.
 - **Optional BLAKE3 Challenge-Response Auth**: `--auth-token` protects TCP daemon deployments.
 

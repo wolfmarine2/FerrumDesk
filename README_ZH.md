@@ -42,7 +42,11 @@
   - **`SolidFill` 纯色块**：单色区域压缩至 4 字节。
   - **文本/UI 无损通道（`QOI` / `LZ4` / `Zstd`）**：代码编辑器与终端字体锐利无锯齿。
   - **高熵图片自适应 `JPEG`**：壁纸、图片与视频区域自动切换纯 Rust JPEG 压缩。
-  - **预留视频流扩展槽位（`H264` / `Vp8` / `Av1` / `Hevc`）**：无需修改 FDP v1 帧头即可扩展软/硬件视频编码。
+- **整帧 H.264 视频 + GPU 硬件编码** *（默认视频模式 `--video h264`）*：
+  - 编码器按主机能力自动选择，**GPU 优先，与 RustDesk / CrossDesk 同一思路**：**`h264_nvenc`**（NVIDIA，直接吃 BGR 原始帧，CPU 零色彩转换）→ **`h264_vaapi`**（Intel / AMD）→ **`libx264`** → 内建 **OpenH264**（任何机器都能跑）。`--video tiles` 保留像素级无损的瓦片模式。
+  - FFmpeg 与 PipeWire 一样在运行时 `dlopen`（支持 FFmpeg 4.4 → 8.x），二进制**依旧零编译期依赖**：没装 FFmpeg 的机器自动使用 OpenH264。
+  - `--video-encoder auto|nvenc|vaapi|libx264|openh264` 可固定某个编码器；`ferrumd --probe` 会**真实打开**每个编码器，直接报告哪些能在 4K60 下工作、不能用的原因是什么。
+  - 硬件编码前提：显卡驱动（NVIDIA 专有驱动提供 `libnvidia-encode.so.1`；Intel / AMD 需要 VA-API 驱动和 `/dev/dri/renderD*`），以及发行版的 FFmpeg 运行库（`libavcodec` / `libavutil`）。
 - **Windows ↔ Linux 跨平台键位映射**：`fdp-protocol::keysym` 内置完整的 `Win32 VK_*` ↔ `X11 KeySym` ↔ `Linux evdev` 映射表，同时支持 `TextInput`（CJK 输入法直通）与双向剪贴板同步。
 - **可选 BLAKE3 挑战-响应认证**：TCP 监听模式下通过 `--auth-token` 启用零明文口令认证。
 

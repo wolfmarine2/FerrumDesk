@@ -309,8 +309,7 @@ pub fn has_active_scanout() -> bool {
             crtc_id: first.crtc_id,
             ..Default::default()
         };
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC as _, &mut crtc) } < 0
-            || crtc.fb_id == 0
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC as _, &mut crtc) } < 0 || crtc.fb_id == 0
         {
             continue;
         }

@@ -178,12 +178,18 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     Ok(Ok(ClientEvent::Stats(s))) => {
                         // Surface the server's own capture/encode split so a low frame rate can be
                         // attributed instead of guessed at.
+                        let encoder = if s.encoder_name.is_empty() {
+                            "tiles"
+                        } else {
+                            s.encoder_name.as_str()
+                        };
                         eprintln!(
-                            "  server: {:.1} fps | capture {:.2} ms | encode {:.2} ms | dirty {}%",
+                            "  server: {:.1} fps | capture {:.2} ms | encode {:.2} ms | dirty {}% | encoder {}",
                             f64::from(s.fps_x10) / 10.0,
                             f64::from(s.capture_us) / 1000.0,
                             f64::from(s.encode_us) / 1000.0,
-                            s.dirty_tile_ratio_pct
+                            s.dirty_tile_ratio_pct,
+                            encoder
                         );
                     }
                     Ok(Ok(_)) => {}

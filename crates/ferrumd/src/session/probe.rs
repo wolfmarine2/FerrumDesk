@@ -3,6 +3,7 @@ use serde::Serialize;
 use crate::backend::ordered_backend_candidates;
 use crate::config::CliArgs;
 use crate::session::SessionContext;
+use crate::video::{probe_encoders, EncoderProbe};
 
 /// Structured diagnostic output for `ferrumd --probe [--json]`.
 #[derive(Debug, Serialize)]
@@ -10,6 +11,7 @@ pub struct ProbeReport {
     pub version: &'static str,
     pub session: SessionContext,
     pub recommended_chain: Vec<&'static str>,
+    pub video_encoders: Vec<EncoderProbe>,
 }
 
 /// Run environment diagnostics and print a report (JSON or human-readable table) to stdout.
@@ -19,6 +21,7 @@ pub fn run_probe(ctx: &SessionContext, args: &CliArgs) -> anyhow::Result<()> {
         version: env!("CARGO_PKG_VERSION"),
         session: ctx.clone(),
         recommended_chain: chain.iter().map(|c| c.as_str()).collect(),
+        video_encoders: probe_encoders(),
     };
 
     if args.json {
@@ -71,6 +74,21 @@ pub fn run_probe(ctx: &SessionContext, args: &CliArgs) -> anyhow::Result<()> {
         yes_no(ctx.has_uinput_write)
     );
     println!("Virtual (Xvfb)   : {}", yes_no(ctx.has_xvfb));
+    println!(
+        "Video Encoders   : preference = {:?} (whole-frame H.264; GPU encoders first)",
+        args.video_encoder
+    );
+    for probe in &report.video_encoders {
+        let kind = if probe.hardware {
+            "hardware"
+        } else {
+            "software"
+        };
+        match &probe.status {
+            Ok(geometry) => println!("  {:<14} {kind:<8} OK, opened at {geometry}", probe.name),
+            Err(reason) => println!("  {:<14} {kind:<8} unavailable: {reason}", probe.name),
+        }
+    }
     println!(
         "Backend Priority : {}",
         if report.recommended_chain.is_empty() {

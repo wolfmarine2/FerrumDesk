@@ -3,12 +3,14 @@ mod config;
 mod metrics;
 mod server;
 mod session;
+mod video;
 mod watchdog;
 
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -60,6 +62,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
+    let mut shutdown = Shutdown::listen()?;
     if args.stdio {
         info!(
             "starting ferrumd v{} in --stdio mode (detected: {} on {})",
@@ -68,9 +71,9 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
             ctx.display_server
         );
         let stream = StdioStream::new();
-        tokio::select! {
-            res = serve_session(stream, ctx, args) => res,
-            _ = shutdown_signal() => {
+        match serve_until_shutdown(stream, ctx, args, &mut shutdown).await {
+            SessionEnd::Closed(res) => res,
+            SessionEnd::Shutdown => {
                 info!("received shutdown signal, exiting --stdio session");
                 Ok(())
             }
@@ -82,7 +85,7 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
             let accept_fut = listener.accept();
             let stream = tokio::select! {
                 res = accept_fut => res?.0,
-                _ = shutdown_signal() => {
+                _ = shutdown.received() => {
                     info!("received shutdown signal");
                     break;
                 }
@@ -100,8 +103,13 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
             // Re-discover the live desktop environment per incoming connection so a long-running
             // daemon always reflects recent GUI logins, unlocks, or Wayland/D-Bus restarts.
             let fresh_ctx = discover_session(&args);
-            if let Err(e) = serve_session(stream, fresh_ctx, args.clone()).await {
-                warn!("FDP Unix session ended with error: {e:#}");
+            match serve_until_shutdown(stream, fresh_ctx, args.clone(), &mut shutdown).await {
+                SessionEnd::Closed(Err(e)) => warn!("FDP Unix session ended with error: {e:#}"),
+                SessionEnd::Shutdown => {
+                    info!("received shutdown signal, dropping the active session");
+                    break;
+                }
+                SessionEnd::Closed(Ok(())) => {}
             }
             if args.once {
                 break;
@@ -116,7 +124,7 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
             let accept_fut = listener.accept();
             let (stream, peer) = tokio::select! {
                 res = accept_fut => res?,
-                _ = shutdown_signal() => {
+                _ = shutdown.received() => {
                     info!("received shutdown signal");
                     break;
                 }
@@ -136,8 +144,13 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
             // Re-discover the live desktop environment per incoming connection so a long-running
             // daemon always reflects recent GUI logins, unlocks, or Wayland/D-Bus restarts.
             let fresh_ctx = discover_session(&args);
-            if let Err(e) = serve_session(stream, fresh_ctx, args.clone()).await {
-                error!("FDP TCP session ({peer}) ended: {e:#}");
+            match serve_until_shutdown(stream, fresh_ctx, args.clone(), &mut shutdown).await {
+                SessionEnd::Closed(Err(e)) => error!("FDP TCP session ({peer}) ended: {e:#}"),
+                SessionEnd::Shutdown => {
+                    info!("received shutdown signal, dropping the session with {peer}");
+                    break;
+                }
+                SessionEnd::Closed(Ok(())) => {}
             }
             if args.once {
                 break;
@@ -151,23 +164,55 @@ async fn run_server(ctx: session::SessionContext, args: CliArgs) -> Result<()> {
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+/// SIGINT / SIGTERM, registered once for the lifetime of the process.
+///
+/// tokio hands a signal only to streams that were registered before it arrived, so the stream
+/// has to outlive every `select!` that polls it. Registering a fresh one per call swallowed all
+/// signals that came while nothing was polling (i.e. for the whole duration of a session): a
+/// daemon with an active client ignored `kill` and `systemctl stop` for good.
+struct Shutdown {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
 
+impl Shutdown {
+    fn listen() -> Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("cannot listen for SIGINT")?,
+            terminate: signal(SignalKind::terminate()).context("cannot listen for SIGTERM")?,
+        })
+    }
+
+    /// Resolves as soon as SIGINT or SIGTERM has been received, whenever that was.
+    async fn received(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {},
+            _ = self.terminate.recv() => {},
+        }
+    }
+}
+
+/// How a served connection ended.
+enum SessionEnd {
+    /// The client disconnected, or the session failed.
+    Closed(Result<()>),
+    /// SIGINT / SIGTERM arrived while the session was running.
+    Shutdown,
+}
+
+/// Serve one connection until it ends or a shutdown signal arrives.
+async fn serve_until_shutdown<S>(
+    stream: S,
+    ctx: session::SessionContext,
+    args: CliArgs,
+    shutdown: &mut Shutdown,
+) -> SessionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        res = serve_session(stream, ctx, args) => SessionEnd::Closed(res),
+        _ = shutdown.received() => SessionEnd::Shutdown,
     }
 }

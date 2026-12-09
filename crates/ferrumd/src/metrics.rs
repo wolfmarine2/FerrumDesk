@@ -92,6 +92,7 @@ impl MetricsTracker {
             dirty_tile_ratio_pct: dirty_pct,
             frames_sent: self.total_frames,
             backend_name: backend_name.to_string(),
+            encoder_name: String::new(),
         })
     }
 }

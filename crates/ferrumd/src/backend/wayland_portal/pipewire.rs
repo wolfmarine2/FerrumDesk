@@ -31,6 +31,11 @@ const SPA_DATA_MEMPTR: u32 = 1;
 const SPA_DATA_MEMFD: u32 = 2;
 const SPA_DATA_DMABUF: u32 = 3;
 
+/// Recycled full-frame buffers kept between PipeWire callbacks. Three cover the frame being
+/// encoded, its successor and one arriving while the server is busy; more only wastes memory
+/// (a 4K frame is 31 MiB).
+const MAX_SPARE_BUFFERS: usize = 3;
+
 #[repr(C)]
 struct SpaList {
     next: *mut SpaList,
@@ -216,6 +221,38 @@ struct StreamCallbackData {
     logged_first_frame: AtomicBool,
     format: Mutex<Option<NegotiatedVideoFormat>>,
     latest_frame: Arc<(Mutex<Option<CapturedFrame>>, Condvar)>,
+    /// Full-frame buffers recycled between callbacks, shared with `PipeWireReceiver`.
+    spare_buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl StreamCallbackData {
+    /// Copy `src` into a recycled buffer. A fresh 31 MiB allocation per 4K frame costs several
+    /// milliseconds of page faults on PipeWire's real-time thread.
+    fn copy_into_spare(&self, src: &[u8]) -> Vec<u8> {
+        let spare = self
+            .spare_buffers
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop());
+        // A buffer too small for the current resolution is simply dropped: keeping it would
+        // only pop it again on the next frame.
+        match spare {
+            Some(mut buffer) if buffer.capacity() >= src.len() => {
+                buffer.extend_from_slice(src);
+                buffer
+            }
+            _ => src.to_vec(),
+        }
+    }
+
+    /// Return a buffer to the pool for reuse, unless the pool is already full.
+    fn recycle_buffer(&self, buffer: Vec<u8>) {
+        if let Ok(mut pool) = self.spare_buffers.lock() {
+            if pool.len() < MAX_SPARE_BUFFERS {
+                pool.push(buffer);
+            }
+        }
+    }
 }
 
 unsafe impl Send for StreamCallbackData {}
@@ -322,7 +359,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                 && offset + expected <= d.maxsize as usize
             {
                 let src = std::slice::from_raw_parts((d.data as *const u8).add(offset), expected);
-                Some(src.to_vec())
+                Some(cb.copy_into_spare(src))
             } else if matches!(d.type_, SPA_DATA_MEMFD | SPA_DATA_DMABUF | SPA_DATA_MEMPTR)
                 && d.fd >= 0
                 && d.maxsize > 0
@@ -355,7 +392,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                     let res = if base + expected <= map_len && copy_size >= expected {
                         let src =
                             std::slice::from_raw_parts((mapped as *const u8).add(base), expected);
-                        Some(src.to_vec())
+                        Some(cb.copy_into_spare(src))
                     } else {
                         None
                     };
@@ -382,7 +419,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                     );
                 }
                 if let Ok(mut guard) = cb.latest_frame.0.lock() {
-                    *guard = Some(CapturedFrame {
+                    let frame = CapturedFrame {
                         display_id: cb.display_id,
                         width: fmt.width as u16,
                         height: fmt.height as u16,
@@ -390,7 +427,12 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                         format: fmt.pixel_format,
                         pixels,
                         damage_rects: None,
-                    });
+                    };
+                    // A frame that arrived while the server was busy never gets encoded; its
+                    // buffer goes straight back to the pool.
+                    if let Some(superseded) = guard.replace(frame) {
+                        cb.recycle_buffer(superseded.pixels);
+                    }
                     cb.latest_frame.1.notify_one();
                 }
             }
@@ -411,6 +453,7 @@ pub struct PipeWireReceiver {
     _events: Box<PwStreamEvents>,
     _cb_data: Box<StreamCallbackData>,
     latest_frame: Arc<(Mutex<Option<CapturedFrame>>, Condvar)>,
+    spare_buffers: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 unsafe impl Send for PipeWireReceiver {}
@@ -477,6 +520,7 @@ impl PipeWireReceiver {
             }
 
             let latest_frame = Arc::new((Mutex::new(None), Condvar::new()));
+            let spare_buffers = Arc::new(Mutex::new(Vec::new()));
             let mut cb_data = Box::new(StreamCallbackData {
                 stream,
                 update_params_fn: api.pw_stream_update_params,
@@ -486,6 +530,7 @@ impl PipeWireReceiver {
                 logged_first_frame: AtomicBool::new(false),
                 format: Mutex::new(None),
                 latest_frame: Arc::clone(&latest_frame),
+                spare_buffers: Arc::clone(&spare_buffers),
             });
 
             let mut hook: Box<SpaHook> = Box::new(std::mem::zeroed());
@@ -550,6 +595,7 @@ impl PipeWireReceiver {
                 _events: events,
                 _cb_data: cb_data,
                 latest_frame,
+                spare_buffers,
             })
         }
     }
@@ -557,6 +603,16 @@ impl PipeWireReceiver {
     /// Take the most recently delivered PipeWire video frame (if any).
     pub fn take_latest_frame(&self) -> Option<CapturedFrame> {
         self.latest_frame.0.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Return an encoded frame's buffer so the next PipeWire callback copies into it instead of
+    /// allocating 31 MiB at 4K.
+    pub fn recycle_buffer(&self, buffer: Vec<u8>) {
+        if let Ok(mut pool) = self.spare_buffers.lock() {
+            if pool.len() < MAX_SPARE_BUFFERS {
+                pool.push(buffer);
+            }
+        }
     }
 
     /// Block up to `timeout` until a PipeWire frame is ready in `latest_frame`.

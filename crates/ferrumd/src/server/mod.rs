@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use fdp_protocol::auth::{generate_nonce, verify_auth_mac};
-use fdp_protocol::codec::{H264Encoder, HybridEncoderConfig, HybridTileEncoder};
+use fdp_protocol::codec::{HybridEncoderConfig, HybridTileEncoder};
 use fdp_protocol::wire::{read_message, write_message};
 use fdp_protocol::{
     AuthChallenge, AuthResult, Capabilities, ClipboardUpdate, CodecId, CursorUpdate,
@@ -22,9 +22,33 @@ use crate::backend::open_best_backend;
 use crate::config::{CliArgs, MAX_FPS};
 use crate::metrics::MetricsTracker;
 use crate::session::SessionContext;
+use crate::video::StreamEncoder;
 
 /// Consecutive capture failures before abandoning a backend that opened but cannot deliver frames.
 const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 20;
+
+/// Non-fatal notice telling the client which video encoder serves the session.
+const NOTICE_VIDEO_ENCODER: u32 = 102;
+
+/// Where a session is in the H.264 encoder chain: the configured preference (hardware first),
+/// then the always-available software encoder, then giving up on whole-frame video for tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoStage {
+    Preferred,
+    Software,
+    Off,
+}
+
+impl VideoStage {
+    /// Demote after the current encoder failed mid-stream. A failed encoder is never retried
+    /// within the session: re-probing hardware on every frame would spin the worker.
+    fn demote(self) -> Self {
+        match self {
+            Self::Preferred => Self::Software,
+            Self::Software | Self::Off => Self::Off,
+        }
+    }
+}
 
 /// Commands dispatched from the async FDP reader task into the synchronous desktop backend thread.
 enum BackendCommand {
@@ -166,8 +190,12 @@ where
             };
 
             let mut encoder = HybridTileEncoder::new(encoder_config.clone());
-            let mut h264_encoder: Option<H264Encoder> = None;
+            let mut h264_encoder: Option<StreamEncoder> = None;
             let mut use_h264 = use_h264;
+            let mut video_stage = VideoStage::Preferred;
+            let encoder_choice = args_worker.video_encoder;
+            // Short encoder name reported to the client's status line.
+            let mut encoder_name = String::new();
             let mut h264_quality = encoder_config.quality;
             let mut metrics = MetricsTracker::new();
             let mut active_display_id: Option<u32> = None;
@@ -237,7 +265,17 @@ where
                             encoder.update_config(q.quality, q.lossless_text);
                             h264_quality = q.quality;
                             if let Some(ref mut h264) = h264_encoder {
-                                h264.set_quality(q.quality, current_fps as u16);
+                                if let Err(e) = h264.set_quality(q.quality, current_fps as u16) {
+                                    warn!(
+                                        "H.264 encoder {} cannot apply the new quality: {e:#}",
+                                        h264.name()
+                                    );
+                                    // The current frame goes out as a tile keyframe instead.
+                                    h264_encoder = None;
+                                    video_stage = video_stage.demote();
+                                    encoder.invalidate();
+                                    force_keyframe = true;
+                                }
                             }
                             if q.request_keyframe {
                                 encoder.invalidate();
@@ -296,69 +334,140 @@ where
                             let enc_start = Instant::now();
 
                             // H.264 whole-frame path when negotiated; tile fallback on any error.
-                            let mut sent = false;
+                            // `encoded` means the video encoder consumed this frame (sent, or
+                            // buffered inside a pipelined encoder), so the tile path must skip it.
+                            let mut encoded = false;
                             if use_h264 {
-                                if h264_encoder.is_none() {
-                                    match H264Encoder::new(
-                                        captured.width,
-                                        captured.height,
-                                        h264_quality,
-                                        target_fps,
-                                    ) {
-                                        Ok(enc) => h264_encoder = Some(enc),
-                                        Err(e) => {
-                                            warn!(
-                                                "H.264 init failed, falling back to tiles: {e:#}"
+                                if video_stage == VideoStage::Off {
+                                    use_h264 = false;
+                                } else if h264_encoder.as_ref().is_some_and(|enc| {
+                                    enc.dimensions() != (captured.width, captured.height)
+                                }) {
+                                    // An H.264 encoder is fixed to one geometry: reopen it.
+                                    h264_encoder = None;
+                                    force_keyframe = true;
+                                }
+                                if use_h264 && h264_encoder.is_none() {
+                                    let opened = match video_stage {
+                                        VideoStage::Preferred => StreamEncoder::open(
+                                            captured.width,
+                                            captured.height,
+                                            captured.format,
+                                            h264_quality,
+                                            target_fps,
+                                            encoder_choice,
+                                        ),
+                                        VideoStage::Software => {
+                                            StreamEncoder::open_software(
+                                                captured.width,
+                                                captured.height,
+                                                h264_quality,
+                                                target_fps,
+                                            )
+                                            .map(|enc| (enc, Vec::new()))
+                                            .map_err(|e| format!("{e:#}"))
+                                        }
+                                        VideoStage::Off => unreachable!("handled above"),
+                                    };
+                                    match opened {
+                                        Ok((enc, skipped)) => {
+                                            info!(
+                                                "H.264 video encoder: {}{}",
+                                                enc.describe(),
+                                                if skipped.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!(" (skipped: {})", skipped.join("; "))
+                                                }
                                             );
+                                            let mut message =
+                                                format!("视频编码器: {}", enc.describe());
+                                            if !enc.hardware() && !skipped.is_empty() {
+                                                message.push_str(&format!(
+                                                    "；更高优先级的编码器不可用：{}",
+                                                    skipped.join("；")
+                                                ));
+                                            }
+                                            encoder_name = enc.name().to_string();
+                                            let _ = worker_tx.try_send(FdpMessage::ErrorNotice(
+                                                ErrorNotice {
+                                                    code: NOTICE_VIDEO_ENCODER,
+                                                    fatal: false,
+                                                    message: message.chars().take(480).collect(),
+                                                },
+                                            ));
+                                            h264_encoder = Some(enc);
+                                        }
+                                        Err(reason) => {
+                                            warn!(
+                                                "no H.264 encoder available, streaming tiles: {reason}"
+                                            );
+                                            let _ = worker_tx.try_send(FdpMessage::ErrorNotice(
+                                                ErrorNotice {
+                                                    code: NOTICE_VIDEO_ENCODER,
+                                                    fatal: false,
+                                                    message: format!(
+                                                        "未找到可用的 H.264 编码器，改用瓦片模式：{reason}"
+                                                    )
+                                                    .chars()
+                                                    .take(480)
+                                                    .collect(),
+                                                },
+                                            ));
+                                            video_stage = VideoStage::Off;
                                             use_h264 = false;
                                         }
                                     }
                                 }
-                                if let Some(ref mut h264) = h264_encoder {
-                                    if force_keyframe {
-                                        h264.request_keyframe();
-                                    }
-                                    match h264.encode(
+                                if let Some(enc) = h264_encoder.as_mut() {
+                                    match enc.encode(
                                         &captured.pixels,
                                         captured.stride_bytes,
                                         captured.format,
                                         force_keyframe,
                                     ) {
-                                        Ok(packet) => {
-                                            let encode_us = enc_start.elapsed().as_micros() as u64;
-                                            frame_id += 1;
+                                        Ok(packets) => {
+                                            encoded = true;
                                             force_keyframe = false;
                                             last_frame_sent_at = Instant::now();
-                                            metrics.record_frame(
-                                                capture_us,
-                                                encode_us,
-                                                packet.data.len(),
-                                                1,
-                                                1,
-                                            );
-                                            let vf = VideoFrame {
-                                                frame_id,
-                                                timestamp_us: now_unix_us(),
-                                                display_id: captured.display_id,
-                                                width: captured.width,
-                                                height: captured.height,
-                                                keyframe: packet.keyframe,
-                                                data: packet.data,
-                                            };
-                                            if worker_tx
-                                                .blocking_send(FdpMessage::VideoFrame(vf))
-                                                .is_err()
-                                            {
+                                            let encode_us = enc_start.elapsed().as_micros() as u64;
+                                            let mut bytes = 0usize;
+                                            let mut writer_open = true;
+                                            for packet in packets {
+                                                frame_id += 1;
+                                                bytes += packet.data.len();
+                                                let vf = VideoFrame {
+                                                    frame_id,
+                                                    timestamp_us: now_unix_us(),
+                                                    display_id: captured.display_id,
+                                                    width: captured.width,
+                                                    height: captured.height,
+                                                    keyframe: packet.keyframe,
+                                                    data: packet.data,
+                                                };
+                                                if worker_tx
+                                                    .blocking_send(FdpMessage::VideoFrame(vf))
+                                                    .is_err()
+                                                {
+                                                    writer_open = false;
+                                                    break;
+                                                }
+                                            }
+                                            metrics.record_frame(capture_us, encode_us, bytes, 1, 1);
+                                            if !writer_open {
                                                 break;
                                             }
-                                            sent = true;
                                         }
                                         Err(e) => {
                                             warn!(
-                                                "H.264 encode failed, falling back to tiles: {e:#}"
+                                                "H.264 encoder {} failed, demoting: {e:#}",
+                                                enc.name()
                                             );
-                                            use_h264 = false;
                                             h264_encoder = None;
+                                            video_stage = video_stage.demote();
+                                            if video_stage == VideoStage::Off {
+                                                use_h264 = false;
+                                            }
                                             force_keyframe = true;
                                             encoder.invalidate();
                                         }
@@ -366,7 +475,7 @@ where
                                 }
                             }
 
-                            if !sent {
+                            if !encoded {
                                 match encoder.encode_frame(
                                     &captured.pixels,
                                     captured.width,
@@ -409,6 +518,8 @@ where
                                     Err(e) => warn!("tile encoding error: {e:#}"),
                                 }
                             }
+                            // The pixels are no longer needed: let the backend reuse the buffer.
+                            backend.recycle_frame(captured);
                             let base =
                                 if now.saturating_duration_since(next_frame_at) > target_interval {
                                     now
@@ -560,7 +671,10 @@ where
                 }
 
                 // Emit periodic server stats every 2 seconds
-                if let Some(stats) = metrics.maybe_snapshot(Duration::from_secs(2), &backend_name) {
+                if let Some(mut stats) =
+                    metrics.maybe_snapshot(Duration::from_secs(2), &backend_name)
+                {
+                    stats.encoder_name = encoder_name.clone();
                     let _ = worker_tx.try_send(FdpMessage::ServerStats(stats));
                 }
 
@@ -626,9 +740,9 @@ where
     };
 
     let mut negotiated_caps = backend_caps.intersect(client_hello.capabilities);
-    // H.264 is opt-in (`--video h264`): the pure-Rust software encoder is CPU-heavy at desktop
-    // resolutions, so the default `auto` mode keeps the parallel tile path for crisp, low-CPU
-    // streaming. Hardware (NVENC) backends can enable video mode by default later.
+    // Whole-frame H.264 is the default video mode. Which encoder serves it is decided when the
+    // first frame arrives (it depends on the capture format and size): hardware when the host
+    // has NVENC/VA-API, otherwise software, with the tile path behind all of them.
     let use_h264 = args.video == crate::config::VideoMode::H264
         && negotiated_caps.contains(Capabilities::VIDEO_STREAM_H264)
         && negotiated_codecs.contains(&CodecId::H264);
@@ -738,7 +852,10 @@ where
         allowed_codecs: negotiated_codecs,
     };
     if use_h264 {
-        info!("H.264 video stream enabled via --video h264 (pure-Rust encoder, tile fallback on error)");
+        info!(
+            "H.264 video stream enabled (encoder preference: {:?}, tile fallback on error)",
+            args.video_encoder
+        );
     }
     let _ = start_tx.send((
         encoder_config,

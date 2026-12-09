@@ -59,11 +59,12 @@ impl H264Encoder {
     }
 
     fn build(config: EncoderConfig) -> Result<OhEncoder> {
-        OhEncoder::with_api_config(openh264::OpenH264API::from_source(), config)
-            .map_err(|e| ProtocolError::Codec {
+        OhEncoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| {
+            ProtocolError::Codec {
                 codec: "h264",
                 detail: format!("OpenH264 encoder init failed: {e}"),
-            })
+            }
+        })
     }
 
     /// Encode one captured frame. `force_idr` requests an immediate keyframe (first frame,
@@ -95,10 +96,13 @@ impl H264Encoder {
             self.read_pixels(&packed, format);
         }
 
-        let bitstream = self.inner.encode(&self.yuv).map_err(|e| ProtocolError::Codec {
-            codec: "h264",
-            detail: format!("OpenH264 encode failed: {e}"),
-        })?;
+        let bitstream = self
+            .inner
+            .encode(&self.yuv)
+            .map_err(|e| ProtocolError::Codec {
+                codec: "h264",
+                detail: format!("OpenH264 encode failed: {e}"),
+            })?;
         let data = bitstream.to_vec();
         if data.is_empty() {
             return Err(ProtocolError::Codec {
@@ -126,6 +130,11 @@ impl H264Encoder {
 
     pub fn request_keyframe(&mut self) {
         self.needs_idr = true;
+    }
+
+    /// Frame geometry the encoder was opened for.
+    pub fn dimensions(&self) -> (u16, u16) {
+        (self.width as u16, self.height as u16)
     }
 
     /// Apply a live quality/FPS change. Rebuilding the encoder forces a fresh IDR.
@@ -183,15 +192,37 @@ impl H264Decoder {
 
     /// Decode one access unit. The returned RGBA buffer is valid until the next call.
     pub fn decode(&mut self, access_unit: &[u8]) -> Result<Option<(u16, u16, &[u8])>> {
-        if self.inner.is_none() {
-            self.inner = Some(
+        let decoded = Self::decode_picture(&mut self.inner, access_unit, &mut self.rgba)?;
+        Ok(decoded.map(|(width, height)| (width, height, &self.rgba[..])))
+    }
+
+    /// Decode one access unit into `out`, resized to `width * height * 4` bytes of RGBA.
+    ///
+    /// A caller that owns the destination (a pooled frame buffer handed to the UI thread) decodes
+    /// into it directly instead of copying out of the decoder's buffer. `out` is left untouched
+    /// when the unit carries no picture.
+    pub fn decode_into(
+        &mut self,
+        access_unit: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(u16, u16)>> {
+        Self::decode_picture(&mut self.inner, access_unit, out)
+    }
+
+    fn decode_picture(
+        inner: &mut Option<openh264::decoder::Decoder>,
+        access_unit: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(u16, u16)>> {
+        if inner.is_none() {
+            *inner = Some(
                 openh264::decoder::Decoder::new().map_err(|e| ProtocolError::Codec {
                     codec: "h264",
                     detail: format!("OpenH264 decoder init failed: {e}"),
                 })?,
             );
         }
-        let decoder = self.inner.as_mut().expect("decoder initialized above");
+        let decoder = inner.as_mut().expect("decoder initialized above");
         // A picture is produced only for frames that complete a frame; SPS/PPS-only units
         // legitimately yield None.
         let Some(yuv) = decoder
@@ -209,28 +240,33 @@ impl H264Decoder {
             .map_err(|_| ProtocolError::InvalidParameter("H.264 width overflow".into()))?;
         let height = u16::try_from(height)
             .map_err(|_| ProtocolError::InvalidParameter("H.264 height overflow".into()))?;
-        i420_to_rgba(&yuv, &mut self.rgba);
-        Ok(Some((width, height, &self.rgba)))
+        i420_to_rgba(&yuv, out);
+        Ok(Some((width, height)))
     }
 }
 
 /// I420 (BT.601 limited range) -> RGBA8888, row-parallel.
+///
+/// Planes are addressed through the source's own row strides. OpenH264's decoder pads every
+/// picture (stride = width + 64 at every resolution), so assuming tightly packed rows scrambles
+/// the image: each output row drifts into its neighbours and luma no longer lines up with chroma.
 fn i420_to_rgba<S: YUVSource>(frame: &S, out: &mut Vec<u8>) {
     use rayon::prelude::*;
     let (w, h) = frame.dimensions();
     let (y_plane, u_plane, v_plane) = (frame.y(), frame.u(), frame.v());
-    let cw = w / 2;
+    let (y_stride, u_stride, v_stride) = frame.strides();
     out.resize(w * h * 4, 255);
 
     out.par_chunks_mut(w * 4)
         .enumerate()
         .for_each(|(row, dst)| {
-            let y_base = row * w;
-            let c_base = (row / 2) * cw;
+            let y_base = row * y_stride;
+            let u_base = (row / 2) * u_stride;
+            let v_base = (row / 2) * v_stride;
             for x in 0..w {
                 let luma = i32::from(y_plane[y_base + x]).saturating_sub(16).max(0);
-                let u = i32::from(u_plane[c_base + x / 2]) - 128;
-                let v = i32::from(v_plane[c_base + x / 2]) - 128;
+                let u = i32::from(u_plane[u_base + x / 2]) - 128;
+                let v = i32::from(v_plane[v_base + x / 2]) - 128;
                 let c = 298 * luma + 128;
                 let r = ((c + 409 * v) >> 8).clamp(0, 255) as u8;
                 let g = ((c - 100 * u - 208 * v) >> 8).clamp(0, 255) as u8;
@@ -313,7 +349,12 @@ mod tests {
 
         encoder.request_keyframe();
         let packet = encoder
-            .encode(&gradient(w, h, 9), usize::from(w) * 4, PixelFormat::Bgrx8888, true)
+            .encode(
+                &gradient(w, h, 9),
+                usize::from(w) * 4,
+                PixelFormat::Bgrx8888,
+                true,
+            )
             .unwrap();
         assert!(packet.keyframe);
     }
@@ -348,5 +389,106 @@ mod tests {
         assert!(contains_idr(&[0, 0, 0, 1, 0x65, 1]));
         assert!(contains_idr(&[0, 0, 1, 0x65, 1]));
         assert!(!contains_idr(&[0, 0, 0, 1, 0x41, 1]));
+    }
+
+    /// Block-coloured test frame: every 16×16 block has a solid colour derived from its
+    /// position, so a decoded pixel identifies exactly where it came from.
+    fn block_frame(width: usize, height: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let (bx, by) = (x / 16, y / 16);
+                let o = (y * width + x) * 4;
+                frame[o..o + 4].copy_from_slice(&[
+                    (by * 37 % 200 + 20) as u8,
+                    (bx * 53 % 200 + 20) as u8,
+                    ((bx + by) * 29 % 200 + 20) as u8,
+                    255,
+                ]);
+            }
+        }
+        frame
+    }
+
+    /// Pixel accuracy across resolutions. The decoder's picture planes are padded (stride is
+    /// width + 64 at every size), and reading them as tightly packed rows scrambles the image
+    /// while still reporting the right dimensions, so a dimensions-only check cannot see it.
+    #[test]
+    fn decoded_pixels_match_the_source_at_every_stride() {
+        for (w, h) in [(320usize, 192usize), (322, 194), (1280, 800), (1920, 1080)] {
+            let source = block_frame(w, h);
+            let mut encoder = H264Encoder::new(w as u16, h as u16, 90, 30).unwrap();
+            let packet = encoder
+                .encode(&source, w * 4, PixelFormat::Bgrx8888, true)
+                .unwrap();
+            let mut decoder = H264Decoder::new();
+            let (dw, dh, rgba) = decoder
+                .decode(&packet.data)
+                .unwrap()
+                .expect("a decoded picture");
+            assert_eq!((usize::from(dw), usize::from(dh)), (w, h));
+            // Block centres only: the edges of a lossy block may ring, its centre may not move.
+            for by in (0..h / 16).step_by(2) {
+                for bx in (0..w / 16).step_by(2) {
+                    let (x, y) = (bx * 16 + 8, by * 16 + 8);
+                    let o = (y * w + x) * 4;
+                    // Source is BGRX, decoded is RGBA.
+                    let want = [source[o + 2], source[o + 1], source[o]];
+                    let got = [rgba[o], rgba[o + 1], rgba[o + 2]];
+                    for (g, want) in got.into_iter().zip(want) {
+                        assert!(
+                            (i32::from(g) - i32::from(want)).abs() <= 24,
+                            "{w}x{h} block ({bx},{by}): decoded {got:?}, source {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `decode_into` must produce exactly what `decode` produces, and must not reallocate a
+    /// destination that already has the right size: reusing the buffer is the whole point.
+    #[test]
+    fn decode_into_matches_decode_and_reuses_the_destination() {
+        let (w, h) = (640usize, 352usize);
+        let mut encoder = H264Encoder::new(w as u16, h as u16, 90, 30).unwrap();
+        let packets: Vec<_> = (0..4u8)
+            .map(|phase| {
+                let mut source = block_frame(w, h);
+                for px in source.as_chunks_mut::<4>().0 {
+                    px[0] = px[0].wrapping_add(phase);
+                }
+                encoder
+                    .encode(&source, w * 4, PixelFormat::Bgrx8888, phase == 0)
+                    .unwrap()
+            })
+            .collect();
+
+        let mut reference = H264Decoder::new();
+        let mut decoder = H264Decoder::new();
+        let mut out: Vec<u8> = Vec::new();
+        let mut capacity = 0;
+        let mut pictures = 0;
+        for packet in &packets {
+            let expected = reference.decode(&packet.data).unwrap();
+            let got = decoder.decode_into(&packet.data, &mut out).unwrap();
+            assert_eq!(got.is_some(), expected.is_some());
+            let (Some((dw, dh)), Some((_, _, rgba))) = (got, expected) else {
+                continue;
+            };
+            pictures += 1;
+            assert_eq!((usize::from(dw), usize::from(dh)), (w, h));
+            assert_eq!(out, rgba);
+            if capacity != 0 {
+                assert_eq!(out.capacity(), capacity, "destination was reallocated");
+            }
+            capacity = out.capacity();
+        }
+        assert!(pictures >= 2, "expected several decoded pictures");
+
+        // A unit without a picture leaves the destination untouched.
+        let before = out.clone();
+        assert_eq!(decoder.decode_into(&[], &mut out).unwrap(), None);
+        assert_eq!(out, before);
     }
 }

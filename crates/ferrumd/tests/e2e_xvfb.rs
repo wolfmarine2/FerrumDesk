@@ -166,14 +166,9 @@ async fn e2e_stdio_virtual_xvfb_streaming_input_and_ping() {
         .expect("clean disconnect");
 }
 
-#[tokio::test]
-async fn e2e_tcp_ephemeral_port_and_blake3_auth() {
-    if !has_xvfb() {
-        eprintln!("skipping e2e_tcp_ephemeral_port_and_blake3_auth: Xvfb not installed");
-        return;
-    }
-
-    let token = "ferrum-e2e-secret-token";
+/// Spawn `ferrumd --listen 127.0.0.1:0` on a private virtual display, wait for its ready banner
+/// and return the child together with the address it is listening on.
+async fn spawn_tcp_server(extra_args: &[&str]) -> (tokio::process::Child, String) {
     let mut child = Command::new(ferrumd_bin())
         .args([
             "--listen",
@@ -184,11 +179,10 @@ async fn e2e_tcp_ephemeral_port_and_blake3_auth() {
             "320x240",
             "--virtual-wm",
             "none",
-            "--auth-token",
-            token,
             "--log-level",
             "warn",
         ])
+        .args(extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -212,6 +206,18 @@ async fn e2e_tcp_ephemeral_port_and_blake3_auth() {
         .as_str()
         .expect("listen address")
         .to_string();
+    (child, addr)
+}
+
+#[tokio::test]
+async fn e2e_tcp_ephemeral_port_and_blake3_auth() {
+    if !has_xvfb() {
+        eprintln!("skipping e2e_tcp_ephemeral_port_and_blake3_auth: Xvfb not installed");
+        return;
+    }
+
+    let token = "ferrum-e2e-secret-token";
+    let (mut child, addr) = spawn_tcp_server(&["--auth-token", token]).await;
 
     // 1. Wrong auth token MUST be rejected
     let bad_res = FdpClient::connect_tcp(
@@ -277,4 +283,66 @@ async fn e2e_tcp_ephemeral_port_and_blake3_auth() {
 
     client.disconnect("done").await.expect("disconnect");
     let _ = child.kill().await;
+}
+
+/// SIGTERM must stop the daemon even while a session is streaming. The signal used to be
+/// watched only while waiting for a connection, so `kill` and `systemctl stop` were ignored for
+/// as long as a client was connected.
+#[tokio::test]
+async fn e2e_tcp_sigterm_stops_an_active_session() {
+    if !has_xvfb() {
+        eprintln!("skipping e2e_tcp_sigterm_stops_an_active_session: Xvfb not installed");
+        return;
+    }
+
+    let (mut child, addr) = spawn_tcp_server(&[]).await;
+    let mut client = FdpClient::connect_tcp(
+        &addr,
+        ClientConfig {
+            client_name: "e2e-sigterm-test".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("connect for SIGTERM test");
+
+    // Wait for the first frame so the session is really streaming, then signal the server.
+    let mut fb = ClientFramebuffer::new();
+    let mut h264_decoder = H264Decoder::new();
+    let mut streaming = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !streaming && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(3), client.next_event())
+            .await
+            .expect("frame timeout")
+            .expect("event error")
+        {
+            ClientEvent::Frame(f) => {
+                client
+                    .decode_and_ack(&f, &mut fb)
+                    .await
+                    .expect("decode first frame");
+                streaming = true;
+            }
+            ClientEvent::Video(v) => {
+                streaming = client
+                    .decode_video_and_ack(&v, &mut fb, &mut h264_decoder)
+                    .await
+                    .expect("decode first video frame");
+            }
+            _ => continue,
+        }
+    }
+    assert!(streaming, "did not receive a frame before signalling");
+
+    let pid = child.id().expect("server pid");
+    // SAFETY: `pid` is the live child spawned above; SIGTERM is its documented stop request.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM should be deliverable to ferrumd");
+
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("ferrumd must exit promptly on SIGTERM while a session is active")
+        .expect("wait for ferrumd");
+    assert!(status.success(), "ferrumd exited with {status}");
 }

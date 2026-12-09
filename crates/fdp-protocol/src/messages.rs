@@ -573,6 +573,10 @@ pub struct ServerStats {
     pub dirty_tile_ratio_pct: u8,
     pub frames_sent: u64,
     pub backend_name: String,
+    /// Whole-frame video encoder serving this session, e.g. `h264_nvenc`; empty for tile
+    /// streaming or until the first encoder has been opened.
+    #[serde(default)]
+    pub encoder_name: String,
 }
 
 /// Non-fatal or fatal diagnostic error notice.

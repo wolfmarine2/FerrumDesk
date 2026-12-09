@@ -195,20 +195,30 @@ impl DesktopBackend for WaylandPortalBackend {
             self.last_frame_size = Some((frame.width, frame.height));
             // PipeWire delivers raw frames with no damage information, so the encoder would hash
             // every tile of a 4K screen on every frame (~2040 tiles). Derive damage from the
-            // previous frame instead: unchanged regions are then skipped entirely.
-            frame.damage_rects = self.previous_pixels.as_ref().and_then(|prev| {
-                diff_damage_rects(
-                    prev,
+            // previous frame instead: unchanged regions are then skipped entirely. The previous
+            // frame's buffer has done its job here and goes back to PipeWire's pool.
+            frame.damage_rects = None;
+            if let Some(previous) = self.previous_pixels.take() {
+                frame.damage_rects = diff_damage_rects(
+                    &previous,
                     &frame.pixels,
                     frame.stride_bytes,
                     frame.width,
                     frame.height,
-                )
-            });
-            self.previous_pixels = Some(frame.pixels.clone());
+                );
+                self.receiver.recycle_buffer(previous);
+            }
             return Ok(Some(frame));
         }
         Ok(None)
+    }
+
+    fn recycle_frame(&mut self, frame: CapturedFrame) {
+        // The frame just encoded becomes the reference for the next frame's damage diff; the
+        // buffer it replaces is free for PipeWire to reuse.
+        if let Some(previous) = self.previous_pixels.replace(frame.pixels) {
+            self.receiver.recycle_buffer(previous);
+        }
     }
 
     fn wait_for_frame(&mut self, timeout: Duration) -> bool {
