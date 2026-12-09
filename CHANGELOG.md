@@ -2,6 +2,12 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.6] - 2026-12-09
+
+### Fixed
+- **Stuttery Streaming After v0.1.5 (H.264 Now Opt-In)**:
+  - v0.1.5 enabled the pure-Rust H.264 software encoder by default whenever the client advertised the capability; at desktop resolutions its per-frame full-screen encode cost exceeded the frame budget, producing visible stutter. H.264 is now **opt-in via `--video h264`**; the default `--video auto` keeps the rayon-parallel tile path (crisp text, low CPU). `ServerHello` no longer advertises `VIDEO_STREAM_H264` unless video mode is actually active, so clients can trust the negotiated capability set. Hardware (NVENC) backends on GPU servers can flip the default later without protocol changes.
+
 ## [0.1.5] - 2026-12-09
 
 ### Added

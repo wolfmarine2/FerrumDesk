@@ -559,7 +559,18 @@ where
         negotiated_codecs
     };
 
-    let negotiated_caps = backend_caps.intersect(client_hello.capabilities);
+    let mut negotiated_caps = backend_caps.intersect(client_hello.capabilities);
+    // H.264 is opt-in (`--video h264`): the pure-Rust software encoder is CPU-heavy at desktop
+    // resolutions, so the default `auto` mode keeps the parallel tile path for crisp, low-CPU
+    // streaming. Hardware (NVENC) backends can enable video mode by default later.
+    let use_h264 = args.video == crate::config::VideoMode::H264
+        && negotiated_caps.contains(Capabilities::VIDEO_STREAM_H264)
+        && negotiated_codecs.contains(&CodecId::H264);
+    if !use_h264 {
+        // Never advertise video capability when the server will not stream video, so clients
+        // can rely on the negotiated capability set to pick their render path.
+        negotiated_caps = Capabilities(negotiated_caps.0 & !Capabilities::VIDEO_STREAM_H264);
+    }
     let tile_size = client_hello.tile_size.clamp(16, 256);
     let target_fps = client_hello
         .preferred_fps
@@ -653,8 +664,6 @@ where
     }
 
     let use_ack_pacing = negotiated_caps.contains(Capabilities::FRAME_ACK_PACING);
-    let use_h264 = negotiated_caps.contains(Capabilities::VIDEO_STREAM_H264)
-        && negotiated_codecs.contains(&CodecId::H264);
     let encoder_config = HybridEncoderConfig {
         tile_size,
         quality: client_hello.preferred_quality.clamp(10, 100),
@@ -663,7 +672,7 @@ where
         allowed_codecs: negotiated_codecs,
     };
     if use_h264 {
-        info!("H.264 video stream negotiated (pure-Rust encoder, tile fallback on error)");
+        info!("H.264 video stream enabled via --video h264 (pure-Rust encoder, tile fallback on error)");
     }
     let _ = start_tx.send((
         encoder_config,

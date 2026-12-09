@@ -6,6 +6,15 @@ use serde::{Deserialize, Serialize};
 /// Maximum supported FDP frame rate (covers 144 / 160 / 165 Hz high-refresh monitors).
 pub const MAX_FPS: u16 = 165;
 
+/// Video streaming mode selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+pub enum VideoMode {
+    /// Pure-Rust parallel tile streaming (default): lowest CPU, pixel-perfect text.
+    Auto,
+    /// Opt-in whole-frame H.264 video stream (FDP 1.1) for continuous-motion content.
+    H264,
+}
+
 /// Transport mode for `ferrumd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum BackendChoice {
@@ -101,6 +110,11 @@ pub struct CliArgs {
     /// Maximum target frame rate cap (1..=165 FPS; clients negotiate up to this ceiling).
     #[arg(long, default_value_t = MAX_FPS)]
     pub fps: u16,
+
+    /// Video codec mode: `auto` = pure-Rust tile streaming (lowest CPU, crisp text);
+    /// `h264` = opt-in whole-frame H.264 video (better for continuous motion/video playback).
+    #[arg(long, value_enum, default_value_t = VideoMode::Auto)]
+    pub video: VideoMode,
 
     /// Initial lossy JPEG quality for high-entropy photo/video tiles (10..=100; >=95 forces lossless).
     #[arg(long, default_value_t = 82)]

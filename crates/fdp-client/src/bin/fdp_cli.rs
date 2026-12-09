@@ -121,7 +121,9 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         }
                     }
                     ClientEvent::Video(video) => {
-                        if client.decode_video_and_ack(&video, &mut fb, &mut h264).await?
+                        if client
+                            .decode_video_and_ack(&video, &mut fb, &mut h264)
+                            .await?
                             && fb.width > 0
                             && fb.height > 0
                         {
@@ -168,7 +170,9 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         frames += 1;
                         tiles += 1;
                         bytes += video.data.len() as u64;
-                        client.decode_video_and_ack(&video, &mut fb, &mut h264).await?;
+                        client
+                            .decode_video_and_ack(&video, &mut fb, &mut h264)
+                            .await?;
                     }
                     Ok(Ok(ClientEvent::Disconnected(_))) => break,
                     Ok(Ok(_)) => {}
