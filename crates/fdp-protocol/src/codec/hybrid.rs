@@ -7,6 +7,7 @@ use crate::codec::tile::{
 };
 use crate::error::{ProtocolError, Result};
 use crate::messages::{CodecId, EncodedTile, PixelFormat, DEFAULT_TILE_SIZE};
+use rayon::prelude::*;
 
 /// Configuration for the content-adaptive hybrid tile encoder.
 #[derive(Debug, Clone)]
@@ -53,8 +54,6 @@ pub struct HybridTileEncoder {
     cols: usize,
     rows: usize,
     prev_hashes: Vec<u64>,
-    scratch_bgra: Vec<u8>,
-    scratch_rgb: Vec<u8>,
 }
 
 impl HybridTileEncoder {
@@ -66,8 +65,6 @@ impl HybridTileEncoder {
             cols: 0,
             rows: 0,
             prev_hashes: Vec::new(),
-            scratch_bgra: Vec::with_capacity(64 * 64 * 4),
-            scratch_rgb: Vec::with_capacity(64 * 64 * 3),
         }
     }
 
@@ -83,10 +80,6 @@ impl HybridTileEncoder {
     /// Force the next frame to emit all tiles (keyframe).
     pub fn invalidate(&mut self) {
         self.prev_hashes.clear();
-    }
-
-    fn allows(&self, codec: CodecId) -> bool {
-        self.config.allowed_codecs.contains(&codec)
     }
 
     /// Encode a captured frame into dirty [`EncodedTile`]s.
@@ -122,19 +115,20 @@ impl HybridTileEncoder {
             self.prev_hashes = vec![0u64; total_tiles];
         }
 
-        let mut tiles = Vec::new();
-        let mut summary = EncodeSummary {
-            total_tiles,
-            ..Default::default()
-        };
+        let config = &self.config;
+        let prev_hashes = &self.prev_hashes;
 
-        for row in 0..rows {
-            let y = (row * usize::from(tile_size)) as u16;
-            let th = (usize::from(height) - usize::from(y)).min(usize::from(tile_size)) as u16;
-
-            for col in 0..cols {
+        // Each candidate is extracted and hashed exactly once. Parallel workers never share the
+        // reusable serial scratch buffer or write hash state; results are committed in tile order.
+        let mut encoded: Vec<(usize, u64, Result<EncodedTile>)> = (0..total_tiles)
+            .into_par_iter()
+            .filter_map(|idx| {
+                let row = idx / cols;
+                let col = idx % cols;
                 let x = (col * usize::from(tile_size)) as u16;
+                let y = (row * usize::from(tile_size)) as u16;
                 let tw = (usize::from(width) - usize::from(x)).min(usize::from(tile_size)) as u16;
+                let th = (usize::from(height) - usize::from(y)).min(usize::from(tile_size)) as u16;
                 let rect = Rect {
                     x,
                     y,
@@ -145,115 +139,120 @@ impl HybridTileEncoder {
                 if !full_frame {
                     if let Some(damages) = damage_rects {
                         if !damages.iter().any(|d| d.intersects(rect)) {
-                            continue;
+                            return None;
                         }
                     }
                 }
 
-                extract_tile_bgra(frame, stride_bytes, format, rect, &mut self.scratch_bgra);
-                let hash = hash_tile(&self.scratch_bgra);
-                let idx = row * cols + col;
-                if !full_frame && self.prev_hashes[idx] == hash {
-                    continue;
+                let mut buf = Vec::with_capacity(usize::from(tw) * usize::from(th) * 4);
+                extract_tile_bgra(frame, stride_bytes, format, rect, &mut buf);
+                let hash = hash_tile(&buf);
+                if !full_frame && prev_hashes[idx] == hash {
+                    return None;
                 }
-                self.prev_hashes[idx] = hash;
-
-                let (codec, data) = self.encode_single_tile(tw, th)?;
-                summary.dirty_tiles += 1;
-                summary.encoded_bytes += data.len();
-                match codec {
-                    CodecId::SolidFill => summary.solid_tiles += 1,
-                    CodecId::Jpeg => summary.lossy_tiles += 1,
-                    _ => summary.lossless_tiles += 1,
-                }
-
-                tiles.push(EncodedTile {
-                    x,
-                    y,
-                    width: tw,
-                    height: th,
-                    codec,
-                    data,
+                Some((idx, hash, x, y, tw, th, buf))
+            })
+            .map(|(idx, hash, x, y, tw, th, buf)| {
+                let encoded = encode_tile_standalone(&buf, tw, th, config).map(|(codec, data)| {
+                    EncodedTile {
+                        x,
+                        y,
+                        width: tw,
+                        height: th,
+                        codec,
+                        data,
+                    }
                 });
+                (idx, hash, encoded)
+            })
+            .collect();
+
+        let mut tiles = Vec::with_capacity(encoded.len());
+        let mut summary = EncodeSummary {
+            total_tiles,
+            ..Default::default()
+        };
+        for (idx, hash, res) in encoded.drain(..) {
+            self.prev_hashes[idx] = hash;
+            let tile = res?;
+            summary.dirty_tiles += 1;
+            summary.encoded_bytes += tile.data.len();
+            match tile.codec {
+                CodecId::SolidFill => summary.solid_tiles += 1,
+                CodecId::Jpeg => summary.lossy_tiles += 1,
+                _ => summary.lossless_tiles += 1,
             }
+            tiles.push(tile);
         }
 
         Ok((tiles, full_frame, summary))
     }
+}
 
-    fn encode_single_tile(&mut self, width: u16, height: u16) -> Result<(CodecId, Vec<u8>)> {
-        let raw = &self.scratch_bgra;
+/// Encode one tile using only local scratch buffers. This is deliberately independent of the
+/// encoder's previous-frame state so rayon can run many tiles concurrently.
+fn encode_tile_standalone(
+    raw: &[u8],
+    width: u16,
+    height: u16,
+    config: &HybridEncoderConfig,
+) -> Result<(CodecId, Vec<u8>)> {
+    let allows = |codec| config.allowed_codecs.contains(&codec);
 
-        // 1. Solid color fast path: 4 bytes total!
-        if self.allows(CodecId::SolidFill) {
-            if let Some(color) = detect_solid_color(raw) {
-                return Ok((CodecId::SolidFill, color.to_vec()));
+    if allows(CodecId::SolidFill) {
+        if let Some(color) = detect_solid_color(raw) {
+            return Ok((CodecId::SolidFill, color.to_vec()));
+        }
+    }
+
+    let unique_colors = estimate_unique_colors(raw);
+    let prefer_lossy_jpeg = allows(CodecId::Jpeg)
+        && config.quality < 95
+        && (!config.lossless_text || unique_colors > 56)
+        && width >= 8
+        && height >= 8;
+
+    if prefer_lossy_jpeg {
+        let mut scratch_rgb = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
+        if let Ok(jpeg_bytes) =
+            encode_jpeg_from_bgra(raw, width, height, config.quality, &mut scratch_rgb)
+        {
+            if jpeg_bytes.len() * 10 < raw.len() * 6 {
+                return Ok((CodecId::Jpeg, jpeg_bytes));
             }
         }
+    }
 
-        // 2. Content-aware classifier: distinguish crisp text/UI from high-entropy photos/video.
-        let unique_colors = estimate_unique_colors(raw);
-        let prefer_lossy_jpeg = self.allows(CodecId::Jpeg)
-            && self.config.quality < 95
-            && (!self.config.lossless_text || unique_colors > 56)
-            && width >= 8
-            && height >= 8;
-
-        if prefer_lossy_jpeg {
-            if let Ok(jpeg_bytes) = encode_jpeg_from_bgra(
-                raw,
-                width,
-                height,
-                self.config.quality,
-                &mut self.scratch_rgb,
-            ) {
-                // Only choose JPEG if it actually saves meaningfully over raw.
-                if jpeg_bytes.len() * 10 < raw.len() * 6 {
-                    return Ok((CodecId::Jpeg, jpeg_bytes));
-                }
+    let mut best: Option<(CodecId, Vec<u8>)> = None;
+    if allows(CodecId::Qoi) {
+        best = Some((CodecId::Qoi, qoi::encode_bgra(raw)));
+    }
+    if allows(CodecId::Zstd) && (config.prefer_zstd || unique_colors <= 24) {
+        if let Ok(zstd_bytes) = zstd::bulk::compress(raw, 1) {
+            if best.as_ref().is_none_or(|(_, b)| zstd_bytes.len() < b.len()) {
+                best = Some((CodecId::Zstd, zstd_bytes));
             }
         }
-
-        // 3. Lossless path: evaluate QOI / LZ4 / Zstd and pick the smallest compact encoding.
-        let mut best: Option<(CodecId, Vec<u8>)> = None;
-
-        if self.allows(CodecId::Qoi) {
-            let qoi_bytes = qoi::encode_bgra(raw);
-            best = Some((CodecId::Qoi, qoi_bytes));
+    } else if allows(CodecId::Lz4) {
+        let lz4_bytes = lz4_flex::compress_prepend_size(raw);
+        if best.as_ref().is_none_or(|(_, b)| lz4_bytes.len() < b.len()) {
+            best = Some((CodecId::Lz4, lz4_bytes));
         }
-
-        if self.allows(CodecId::Zstd) && (self.config.prefer_zstd || unique_colors <= 24) {
-            if let Ok(zstd_bytes) = zstd::bulk::compress(raw, 1) {
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, b)| zstd_bytes.len() < b.len())
-                {
-                    best = Some((CodecId::Zstd, zstd_bytes));
-                }
-            }
-        } else if self.allows(CodecId::Lz4) {
-            let lz4_bytes = lz4_flex::compress_prepend_size(raw);
-            if best.as_ref().is_none_or(|(_, b)| lz4_bytes.len() < b.len()) {
-                best = Some((CodecId::Lz4, lz4_bytes));
-            }
+    }
+    if let Some((codec, bytes)) = best {
+        if bytes.len() < raw.len() || !allows(CodecId::Raw) {
+            return Ok((codec, bytes));
         }
-
-        if let Some((codec, bytes)) = best {
-            if bytes.len() < raw.len() || !self.allows(CodecId::Raw) {
-                return Ok((codec, bytes));
-            }
-        }
-
-        if self.allows(CodecId::Raw) {
-            Ok((CodecId::Raw, raw.clone()))
-        } else if self.allows(CodecId::Lz4) {
-            Ok((CodecId::Lz4, lz4_flex::compress_prepend_size(raw)))
-        } else {
-            Err(ProtocolError::Codec {
-                codec: "hybrid",
-                detail: "no mutually supported codec available".into(),
-            })
-        }
+    }
+    if allows(CodecId::Raw) {
+        Ok((CodecId::Raw, raw.to_vec()))
+    } else if allows(CodecId::Lz4) {
+        Ok((CodecId::Lz4, lz4_flex::compress_prepend_size(raw)))
+    } else {
+        Err(ProtocolError::Codec {
+            codec: "hybrid",
+            detail: "no mutually supported codec available".into(),
+        })
     }
 }
 

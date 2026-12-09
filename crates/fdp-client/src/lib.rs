@@ -19,8 +19,8 @@ use fdp_protocol::{
     AuthResponse, Capabilities, ClientHello, ClipboardUpdate, CodecId, CursorUpdate,
     DisplayTopology, ErrorNotice, FdpMessage, FrameAck, FrameUpdate, KeyEvent, Modifiers,
     MouseButton, PingPong, PointerButton, PointerMove, PointerScroll, QualityHint, ResizeRequest,
-    SelectDisplay, ServerHello, ServerStats, TextInput, DEFAULT_TILE_SIZE, FDP_VERSION_MAJOR,
-    FDP_VERSION_MINOR,
+    SelectDisplay, ServerHello, ServerStats, TextInput, VideoFrame, DEFAULT_TILE_SIZE,
+    FDP_VERSION_MAJOR, FDP_VERSION_MINOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
@@ -62,6 +62,7 @@ impl Default for ClientConfig {
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     Frame(FrameUpdate),
+    Video(VideoFrame),
     Cursor(CursorUpdate),
     Topology(DisplayTopology),
     Clipboard(ClipboardUpdate),
@@ -216,6 +217,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> FdpClient<S> {
         loop {
             match read_message(&mut self.reader).await {
                 Ok(FdpMessage::FrameUpdate(f)) => return Ok(ClientEvent::Frame(f)),
+                Ok(FdpMessage::VideoFrame(v)) => return Ok(ClientEvent::Video(v)),
                 Ok(FdpMessage::CursorUpdate(c)) => return Ok(ClientEvent::Cursor(c)),
                 Ok(FdpMessage::DisplayTopology(t)) => return Ok(ClientEvent::Topology(t)),
                 Ok(FdpMessage::ClipboardUpdate(cb)) => return Ok(ClientEvent::Clipboard(cb)),
@@ -248,6 +250,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> FdpClient<S> {
         let decode_us = start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
         self.send_frame_ack(update.frame_id, decode_us).await?;
         Ok(dirty)
+    }
+
+    /// Decode an H.264 video frame into `fb` and send a paced [`FrameAck`].
+    pub async fn decode_video_and_ack(
+        &mut self,
+        video: &VideoFrame,
+        fb: &mut ClientFramebuffer,
+        decoder: &mut fdp_protocol::codec::H264Decoder,
+    ) -> Result<bool> {
+        let start = Instant::now();
+        let decoded = decoder.decode(&video.data)?;
+        let decode_us = start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+        self.send_frame_ack(video.frame_id, decode_us).await?;
+        if let Some((w, h, rgba)) = decoded {
+            let target_len = usize::from(w) * usize::from(h) * 4;
+            if fb.width != w || fb.height != h || fb.rgba.len() != target_len {
+                fb.width = w;
+                fb.height = h;
+                fb.rgba.resize(target_len, 0);
+            }
+            fb.display_id = video.display_id;
+            fb.last_frame_id = video.frame_id;
+            fb.rgba.copy_from_slice(rgba);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn send_frame_ack(&mut self, frame_id: u64, decode_time_us: u32) -> Result<()> {

@@ -128,6 +128,11 @@ pub trait DesktopBackend: Send {
     }
 
     /// Poll system clipboard UTF-8 text if available.
+    ///
+    /// The live server polls the clipboard off-thread via `clipboard_cli::read_clipboard_via_cli`
+    /// (see `server::serve_session`) so a slow clipboard manager never stalls capture/input;
+    /// this trait hook is retained for backends that may expose a native clipboard source.
+    #[allow(dead_code)]
     fn read_clipboard_text(&mut self) -> Result<Option<String>> {
         Ok(None)
     }

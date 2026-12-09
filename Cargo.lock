@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "fdp-client"
-version = "0.1.1"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "fdp-protocol"
-version = "0.1.1"
+version = "0.1.4"
 dependencies = [
  "blake3",
  "bytes",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "ferrumd"
-version = "0.1.1"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bytes",

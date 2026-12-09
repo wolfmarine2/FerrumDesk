@@ -56,19 +56,8 @@ pub fn extract_tile_bgra(
             for row in 0..th {
                 let src_start = (usize::from(rect.y) + row) * stride_bytes + x_off;
                 let dst_start = row * row_bytes;
-                let src = &frame[src_start..src_start + row_bytes];
-                let dst = &mut out[dst_start..dst_start + row_bytes];
-                for (s, d) in src
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
-                }
+                out[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&frame[src_start..src_start + row_bytes]);
             }
         }
         PixelFormat::Rgba8888 => {

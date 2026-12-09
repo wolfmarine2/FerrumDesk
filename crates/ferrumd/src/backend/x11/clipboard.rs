@@ -13,6 +13,9 @@ impl X11Clipboard {
         Self { last_written: None }
     }
 
+    /// Retained for a future native X11 clipboard source; the live server reads the clipboard
+    /// off-thread via `clipboard_cli` so this helper is not on the capture hot path.
+    #[allow(dead_code)]
     pub fn read_text(&mut self) -> Result<Option<String>> {
         let text = read_clipboard_via_cli(false)?;
         if let Some(ref t) = text {

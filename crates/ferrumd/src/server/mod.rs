@@ -6,12 +6,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use fdp_protocol::auth::{generate_nonce, verify_auth_mac};
-use fdp_protocol::codec::{HybridEncoderConfig, HybridTileEncoder};
+use fdp_protocol::codec::{H264Encoder, HybridEncoderConfig, HybridTileEncoder};
 use fdp_protocol::wire::{read_message, write_message};
 use fdp_protocol::{
     AuthChallenge, AuthResult, Capabilities, ClipboardUpdate, CodecId, CursorUpdate,
     DisplayTopology, ErrorNotice, FdpMessage, FrameUpdate, KeyEvent, PointerButton, PointerMove,
-    PointerScroll, QualityHint, ResizeRequest, ServerHello, FDP_VERSION_MAJOR, FDP_VERSION_MINOR,
+    PointerScroll, QualityHint, ResizeRequest, ServerHello, VideoFrame, FDP_VERSION_MAJOR,
+    FDP_VERSION_MINOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -91,7 +92,7 @@ where
         Vec<fdp_protocol::DisplayInfo>,
         Vec<String>,
     )>;
-    type StartPayload = (HybridEncoderConfig, Capabilities, bool, u16);
+    type StartPayload = (HybridEncoderConfig, Capabilities, bool, u16, bool);
 
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<InitPayload>();
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<StartPayload>();
@@ -155,13 +156,16 @@ where
                 return;
             }
 
-            let Ok((encoder_config, negotiated_caps, use_ack_pacing, target_fps)) =
+            let Ok((encoder_config, negotiated_caps, use_ack_pacing, target_fps, use_h264)) =
                 start_rx.blocking_recv()
             else {
                 return;
             };
 
-            let mut encoder = HybridTileEncoder::new(encoder_config);
+            let mut encoder = HybridTileEncoder::new(encoder_config.clone());
+            let mut h264_encoder: Option<H264Encoder> = None;
+            let mut use_h264 = use_h264;
+            let mut h264_quality = encoder_config.quality;
             let mut metrics = MetricsTracker::new();
             let mut active_display_id: Option<u32> = None;
             let mut current_fps = u64::from(target_fps.max(1));
@@ -171,16 +175,22 @@ where
             let mut last_cursor_pos = (i16::MIN, i16::MIN);
             let mut last_clipboard_sent: Option<String> = None;
             let mut clipboard_seq = 1u64;
-            let mut last_clipboard_poll = Instant::now();
+            let mut last_clipboard_poll = Instant::now() - Duration::from_millis(600);
             let mut last_frame_sent_at = Instant::now();
+            let mut clipboard_pending: Option<
+                std::sync::mpsc::Receiver<anyhow::Result<Option<String>>>,
+            > = None;
             let mut next_frame_at = Instant::now();
 
             while !stop_worker.load(Ordering::Relaxed) {
+                // Pointer motion is a latest-value stream. Collapse motion queued during an
+                // expensive capture/encode, but preserve every button, key and scroll command.
+                let mut pending_motion: Option<PointerMove> = None;
                 // Drain all pending input/control commands immediately for ultra-low latency
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         BackendCommand::PointerMove(ev) => {
-                            let _ = backend.inject_pointer_move(ev);
+                            pending_motion = Some(ev);
                         }
                         BackendCommand::PointerButton(ev) => {
                             let _ = backend.inject_pointer_button(ev);
@@ -221,6 +231,10 @@ where
                                 next_frame_at = Instant::now();
                             }
                             encoder.update_config(q.quality, q.lossless_text);
+                            h264_quality = q.quality;
+                            if let Some(ref mut h264) = h264_encoder {
+                                h264.set_quality(q.quality, current_fps as u16);
+                            }
                             if q.request_keyframe {
                                 encoder.invalidate();
                                 force_keyframe = true;
@@ -241,6 +255,9 @@ where
 
                 if stop_worker.load(Ordering::Relaxed) {
                     break;
+                }
+                if let Some(ev) = pending_motion {
+                    let _ = backend.inject_pointer_move(ev);
                 }
 
                 let target_interval = Duration::from_micros(1_000_000 / current_fps.max(1));
@@ -265,46 +282,120 @@ where
                             got_frame = true;
                             let capture_us = cap_start.elapsed().as_micros() as u64;
                             let enc_start = Instant::now();
-                            match encoder.encode_frame(
-                                &captured.pixels,
-                                captured.width,
-                                captured.height,
-                                captured.stride_bytes,
-                                captured.format,
-                                captured.damage_rects.as_deref(),
-                                force_keyframe,
-                            ) {
-                                Ok((tiles, full_frame, summary)) => {
-                                    let encode_us = enc_start.elapsed().as_micros() as u64;
-                                    if !tiles.is_empty() || full_frame {
-                                        frame_id += 1;
-                                        force_keyframe = false;
-                                        last_frame_sent_at = Instant::now();
-                                        metrics.record_frame(
-                                            capture_us,
-                                            encode_us,
-                                            summary.encoded_bytes,
-                                            summary.dirty_tiles,
-                                            summary.total_tiles,
-                                        );
-                                        let update = FrameUpdate {
-                                            frame_id,
-                                            timestamp_us: now_unix_us(),
-                                            display_id: captured.display_id,
-                                            width: captured.width,
-                                            height: captured.height,
-                                            full_frame,
-                                            tiles,
-                                        };
-                                        if worker_tx
-                                            .blocking_send(FdpMessage::FrameUpdate(update))
-                                            .is_err()
-                                        {
-                                            break;
+
+                            // H.264 whole-frame path when negotiated; tile fallback on any error.
+                            let mut sent = false;
+                            if use_h264 {
+                                if h264_encoder.is_none() {
+                                    match H264Encoder::new(
+                                        captured.width,
+                                        captured.height,
+                                        h264_quality,
+                                        target_fps,
+                                    ) {
+                                        Ok(enc) => h264_encoder = Some(enc),
+                                        Err(e) => {
+                                            warn!("H.264 init failed, falling back to tiles: {e:#}");
+                                            use_h264 = false;
                                         }
                                     }
                                 }
-                                Err(e) => warn!("tile encoding error: {e:#}"),
+                                if let Some(ref mut h264) = h264_encoder {
+                                    if force_keyframe {
+                                        h264.request_keyframe();
+                                    }
+                                    match h264.encode(
+                                        &captured.pixels,
+                                        captured.stride_bytes,
+                                        captured.format,
+                                        force_keyframe,
+                                    ) {
+                                        Ok(packet) => {
+                                            let encode_us =
+                                                enc_start.elapsed().as_micros() as u64;
+                                            frame_id += 1;
+                                            force_keyframe = false;
+                                            last_frame_sent_at = Instant::now();
+                                            metrics.record_frame(
+                                                capture_us,
+                                                encode_us,
+                                                packet.data.len(),
+                                                1,
+                                                1,
+                                            );
+                                            let vf = VideoFrame {
+                                                frame_id,
+                                                timestamp_us: now_unix_us(),
+                                                display_id: captured.display_id,
+                                                width: captured.width,
+                                                height: captured.height,
+                                                keyframe: packet.keyframe,
+                                                data: packet.data,
+                                            };
+                                            if worker_tx
+                                                .blocking_send(FdpMessage::VideoFrame(vf))
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            sent = true;
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "H.264 encode failed, falling back to tiles: {e:#}"
+                                            );
+                                            use_h264 = false;
+                                            h264_encoder = None;
+                                            force_keyframe = true;
+                                            encoder.invalidate();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !sent {
+                                match encoder.encode_frame(
+                                    &captured.pixels,
+                                    captured.width,
+                                    captured.height,
+                                    captured.stride_bytes,
+                                    captured.format,
+                                    captured.damage_rects.as_deref(),
+                                    force_keyframe,
+                                ) {
+                                    Ok((tiles, full_frame, summary)) => {
+                                        let encode_us =
+                                            enc_start.elapsed().as_micros() as u64;
+                                        if !tiles.is_empty() || full_frame {
+                                            frame_id += 1;
+                                            force_keyframe = false;
+                                            last_frame_sent_at = Instant::now();
+                                            metrics.record_frame(
+                                                capture_us,
+                                                encode_us,
+                                                summary.encoded_bytes,
+                                                summary.dirty_tiles,
+                                                summary.total_tiles,
+                                            );
+                                            let update = FrameUpdate {
+                                                frame_id,
+                                                timestamp_us: now_unix_us(),
+                                                display_id: captured.display_id,
+                                                width: captured.width,
+                                                height: captured.height,
+                                                full_frame,
+                                                tiles,
+                                            };
+                                            if worker_tx
+                                                .blocking_send(FdpMessage::FrameUpdate(update))
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => warn!("tile encoding error: {e:#}"),
+                                }
                             }
                             let base =
                                 if now.saturating_duration_since(next_frame_at) > target_interval {
@@ -317,7 +408,7 @@ where
                         Ok(None) => {}
                         Err(e) => {
                             warn!("capture_frame error: {e:#}");
-                            std::thread::sleep(Duration::from_millis(50));
+                            std::thread::sleep(Duration::from_millis(5));
                             next_frame_at = Instant::now();
                         }
                     }
@@ -351,21 +442,53 @@ where
                     }
                 }
 
-                // Poll host clipboard at gentle interval (~600ms)
-                if negotiated_caps.contains(Capabilities::CLIPBOARD_TEXT)
-                    && last_clipboard_poll.elapsed() >= Duration::from_millis(600)
-                {
-                    last_clipboard_poll = Instant::now();
-                    if let Ok(Some(text)) = backend.read_clipboard_text() {
-                        if last_clipboard_sent.as_deref() != Some(text.as_str()) {
-                            last_clipboard_sent = Some(text.clone());
-                            clipboard_seq += 1;
-                            let _ =
-                                worker_tx.try_send(FdpMessage::ClipboardUpdate(ClipboardUpdate {
-                                    mime_type: "text/plain;charset=utf-8".into(),
-                                    sequence: clipboard_seq,
-                                    data: text.into_bytes(),
-                                }));
+                // Clipboard helpers are blocking external processes. Run at most one detached
+                // poll on the blocking pool and never let a clipboard manager stall capture/input.
+                if negotiated_caps.contains(Capabilities::CLIPBOARD_TEXT) {
+                    if let Some(rx) = clipboard_pending.take() {
+                        match rx.try_recv() {
+                            Ok(Ok(Some(text))) => {
+                                if last_clipboard_sent.as_deref() != Some(text.as_str()) {
+                                    last_clipboard_sent = Some(text.clone());
+                                    clipboard_seq += 1;
+                                    let _ = worker_tx.try_send(FdpMessage::ClipboardUpdate(
+                                        ClipboardUpdate {
+                                            mime_type: "text/plain;charset=utf-8".into(),
+                                            sequence: clipboard_seq,
+                                            data: text.into_bytes(),
+                                        },
+                                    ));
+                                }
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(e)) => debug!("clipboard poll failed: {e:#}"),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                clipboard_pending = Some(rx);
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                        }
+                    }
+                    if clipboard_pending.is_none()
+                        && last_clipboard_poll.elapsed() >= Duration::from_millis(600)
+                    {
+                        last_clipboard_poll = Instant::now();
+                        let prefer_wayland = backend.name().starts_with("wayland");
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        // This worker is a bare std::thread, NOT inside a Tokio runtime context,
+                        // so spawn_blocking would panic ("no reactor running"). Use a dedicated
+                        // short-lived std thread + std channel for the blocking clipboard call.
+                        clipboard_pending = Some(rx);
+                        if let Err(e) = std::thread::Builder::new()
+                            .name("ferrumd-clipboard".into())
+                            .spawn(move || {
+                                let result = crate::backend::clipboard_cli::read_clipboard_via_cli(
+                                    prefer_wayland,
+                                );
+                                let _ = tx.send(result);
+                            })
+                        {
+                            clipboard_pending = None;
+                            warn!("failed to spawn clipboard poll: {e}");
                         }
                     }
                 }
@@ -530,6 +653,8 @@ where
     }
 
     let use_ack_pacing = negotiated_caps.contains(Capabilities::FRAME_ACK_PACING);
+    let use_h264 = negotiated_caps.contains(Capabilities::VIDEO_STREAM_H264)
+        && negotiated_codecs.contains(&CodecId::H264);
     let encoder_config = HybridEncoderConfig {
         tile_size,
         quality: client_hello.preferred_quality.clamp(10, 100),
@@ -537,7 +662,16 @@ where
         prefer_zstd: args.prefer_zstd,
         allowed_codecs: negotiated_codecs,
     };
-    let _ = start_tx.send((encoder_config, negotiated_caps, use_ack_pacing, target_fps));
+    if use_h264 {
+        info!("H.264 video stream negotiated (pure-Rust encoder, tile fallback on error)");
+    }
+    let _ = start_tx.send((
+        encoder_config,
+        negotiated_caps,
+        use_ack_pacing,
+        target_fps,
+        use_h264,
+    ));
 
     // Async writer task
     let writer_task = tokio::spawn(async move {

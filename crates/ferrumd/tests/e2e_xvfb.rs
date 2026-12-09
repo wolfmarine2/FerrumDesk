@@ -2,6 +2,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use fdp_client::{ClientConfig, ClientEvent, ClientFramebuffer, FdpClient};
+use fdp_protocol::codec::H264Decoder;
 use fdp_protocol::{Modifiers, MouseButton};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -75,8 +76,9 @@ async fn e2e_stdio_virtual_xvfb_streaming_input_and_ping() {
     assert_eq!(client.server_hello.displays[0].width, 640);
     assert_eq!(client.server_hello.displays[0].height, 480);
 
-    // Receive and decode first real X11 MIT-SHM keyframe
+    // Receive and decode first real frame (tile or H.264 video)
     let mut fb = ClientFramebuffer::new();
+    let mut h264_decoder = H264Decoder::new();
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut got_frame = false;
     while Instant::now() < deadline {
@@ -96,6 +98,19 @@ async fn e2e_stdio_virtual_xvfb_streaming_input_and_ping() {
                 assert!(!dirty.is_empty());
                 got_frame = true;
                 break;
+            }
+            ClientEvent::Video(video) => {
+                let got_picture = client
+                    .decode_video_and_ack(&video, &mut fb, &mut h264_decoder)
+                    .await
+                    .expect("decode and ack video");
+                if got_picture {
+                    assert_eq!(fb.width, 640);
+                    assert_eq!(fb.height, 480);
+                    assert_eq!(fb.rgba.len(), 640 * 480 * 4);
+                    got_frame = true;
+                    break;
+                }
             }
             ClientEvent::Cursor(c) => fb.apply_cursor_update(&c),
             _ => {}
@@ -225,23 +240,40 @@ async fn e2e_tcp_ephemeral_port_and_blake3_auth() {
     assert_eq!(client.server_hello.backend_name, "virtual-xvfb");
 
     let mut fb = ClientFramebuffer::new();
-    let frame = loop {
-        match tokio::time::timeout(Duration::from_secs(5), client.next_event())
+    let mut h264_decoder = H264Decoder::new();
+    let mut got_frame = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(3), client.next_event())
             .await
             .expect("frame timeout")
             .expect("event error")
         {
-            ClientEvent::Frame(f) => break f,
+            ClientEvent::Frame(f) => {
+                let dirty = client
+                    .decode_and_ack(&f, &mut fb)
+                    .await
+                    .expect("decode TCP frame");
+                assert!(!dirty.is_empty());
+                got_frame = true;
+                break;
+            }
+            ClientEvent::Video(v) => {
+                if client
+                    .decode_video_and_ack(&v, &mut fb, &mut h264_decoder)
+                    .await
+                    .expect("decode TCP video")
+                {
+                    got_frame = true;
+                    break;
+                }
+            }
             _ => continue,
         }
-    };
-    let dirty = client
-        .decode_and_ack(&frame, &mut fb)
-        .await
-        .expect("decode TCP frame");
+    }
+    assert!(got_frame, "did not receive TCP frame");
     assert_eq!(fb.width, 320);
     assert_eq!(fb.height, 240);
-    assert!(!dirty.is_empty());
 
     client.disconnect("done").await.expect("disconnect");
     let _ = child.kill().await;

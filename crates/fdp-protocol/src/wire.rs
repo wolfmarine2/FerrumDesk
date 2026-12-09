@@ -7,7 +7,7 @@ use crate::messages::{
     CursorUpdate, DisplayTopology, EncodedTile, ErrorNotice, FdpMessage, FrameAck, FrameUpdate,
     KeyEvent, MessageType, Modifiers, MouseButton, PingPong, PointerButton, PointerMove,
     PointerScroll, QualityHint, ResizeRequest, SelectDisplay, ServerHello, ServerStats, TextInput,
-    FDP_HEADER_LEN, FDP_MAGIC, FDP_MAX_PAYLOAD_LEN,
+    VideoFrame, FDP_HEADER_LEN, FDP_MAGIC, FDP_MAX_PAYLOAD_LEN,
 };
 
 /// Encode a single [`FdpMessage`] into a framed wire buffer (12-byte header + payload).
@@ -16,6 +16,7 @@ pub fn encode_message(msg: &FdpMessage, out: &mut BytesMut) -> Result<()> {
     let channel = msg_type.channel() as u16;
     let flags = match msg {
         FdpMessage::FrameUpdate(f) if f.full_frame => frame_flags::KEYFRAME,
+        FdpMessage::VideoFrame(v) if v.keyframe => frame_flags::KEYFRAME,
         FdpMessage::PointerMove(_)
         | FdpMessage::PointerButton(_)
         | FdpMessage::PointerScroll(_)
@@ -155,6 +156,16 @@ fn encode_payload(msg: &FdpMessage, out: &mut BytesMut) -> Result<()> {
             out.put_u64_le(a.frame_id);
             out.put_u32_le(a.decode_time_us);
         }
+        FdpMessage::VideoFrame(v) => {
+            out.put_u64_le(v.frame_id);
+            out.put_u64_le(v.timestamp_us);
+            out.put_u32_le(v.display_id);
+            out.put_u16_le(v.width);
+            out.put_u16_le(v.height);
+            out.put_u8(u8::from(v.keyframe));
+            out.put_u32_le(v.data.len() as u32);
+            out.put_slice(&v.data);
+        }
         FdpMessage::CursorUpdate(c) => {
             out.put_u8(u8::from(c.visible));
             out.put_u64_le(c.hash);
@@ -288,6 +299,27 @@ fn decode_payload(msg_type: MessageType, mut payload: &[u8]) -> Result<FdpMessag
             Ok(FdpMessage::FrameAck(FrameAck {
                 frame_id: payload.get_u64_le(),
                 decode_time_us: payload.get_u32_le(),
+            }))
+        }
+        MessageType::VideoFrame => {
+            ensure_remaining(payload, 27, "VideoFrame header")?;
+            let frame_id = payload.get_u64_le();
+            let timestamp_us = payload.get_u64_le();
+            let display_id = payload.get_u32_le();
+            let width = payload.get_u16_le();
+            let height = payload.get_u16_le();
+            let keyframe = payload.get_u8() != 0;
+            let data_len = payload.get_u32_le() as usize;
+            ensure_remaining(payload, data_len, "VideoFrame data")?;
+            let data = payload[..data_len].to_vec();
+            Ok(FdpMessage::VideoFrame(VideoFrame {
+                frame_id,
+                timestamp_us,
+                display_id,
+                width,
+                height,
+                keyframe,
+                data,
             }))
         }
         MessageType::CursorUpdate => {
@@ -489,6 +521,15 @@ mod tests {
                         data: vec![1, 2, 3, 4, 5],
                     },
                 ],
+            }),
+            FdpMessage::VideoFrame(VideoFrame {
+                frame_id: 99,
+                timestamp_us: 5_000_000,
+                display_id: 0,
+                width: 1920,
+                height: 1080,
+                keyframe: true,
+                data: vec![0, 0, 0, 1, 0x67, 0x42],
             }),
             FdpMessage::PointerMove(PointerMove {
                 display_id: 0,

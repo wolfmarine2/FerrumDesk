@@ -7,7 +7,7 @@ pub const FDP_MAGIC: [u8; 4] = *b"FDP1";
 pub const FDP_VERSION_MAJOR: u16 = 1;
 
 /// Current FDP protocol minor version.
-pub const FDP_VERSION_MINOR: u16 = 0;
+pub const FDP_VERSION_MINOR: u16 = 1;
 
 /// Fixed 12-byte wire frame header size.
 pub const FDP_HEADER_LEN: usize = 12;
@@ -64,6 +64,8 @@ pub enum MessageType {
     FrameUpdate = 0x20,
     FrameAck = 0x21,
     CursorUpdate = 0x22,
+    /// One complete H.264 Annex-B access unit (never an independently coded tile).
+    VideoFrame = 0x23,
     PointerMove = 0x30,
     PointerButton = 0x31,
     PointerScroll = 0x32,
@@ -92,6 +94,7 @@ impl MessageType {
             0x20 => Some(Self::FrameUpdate),
             0x21 => Some(Self::FrameAck),
             0x22 => Some(Self::CursorUpdate),
+            0x23 => Some(Self::VideoFrame),
             0x30 => Some(Self::PointerMove),
             0x31 => Some(Self::PointerButton),
             0x32 => Some(Self::PointerScroll),
@@ -123,7 +126,7 @@ impl MessageType {
             | Self::ServerStats
             | Self::ErrorNotice
             | Self::Disconnect => ChannelId::Control,
-            Self::FrameUpdate | Self::FrameAck => ChannelId::Video,
+            Self::FrameUpdate | Self::FrameAck | Self::VideoFrame => ChannelId::Video,
             Self::CursorUpdate => ChannelId::Cursor,
             Self::PointerMove
             | Self::PointerButton
@@ -160,6 +163,9 @@ impl Capabilities {
     pub const TEXT_INPUT_IME: u64 = 1 << 10;
     pub const SMOOTH_SCROLL: u64 = 1 << 11;
     pub const VIRTUAL_DISPLAY: u64 = 1 << 12;
+    /// Client and server support whole-frame H.264 Annex-B video (`VideoFrame`).
+    /// Merely advertising `CodecId::H264` is insufficient: the new message is required.
+    pub const VIDEO_STREAM_H264: u64 = 1 << 13;
 
     pub const fn all_standard() -> Self {
         Self(
@@ -173,7 +179,8 @@ impl Capabilities {
                 | Self::KEYSYM_INPUT
                 | Self::SCANCODE_INPUT
                 | Self::TEXT_INPUT_IME
-                | Self::SMOOTH_SCROLL,
+                | Self::SMOOTH_SCROLL
+                | Self::VIDEO_STREAM_H264,
         )
     }
 
@@ -246,6 +253,7 @@ impl CodecId {
             Self::Zstd,
             Self::Jpeg,
             Self::Raw,
+            Self::H264,
         ]
     }
 
@@ -419,6 +427,19 @@ pub struct FrameUpdate {
     pub tiles: Vec<EncodedTile>,
 }
 
+/// A complete H.264 access unit. Inter-frame references are internal to the decoder state;
+/// `data` is Annex-B and includes SPS/PPS whenever `keyframe` is true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrame {
+    pub frame_id: u64,
+    pub timestamp_us: u64,
+    pub display_id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
 /// Client acknowledgment for pacing and adaptive bitrate control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameAck {
@@ -575,6 +596,7 @@ pub enum FdpMessage {
     ResizeRequest(ResizeRequest),
     QualityHint(QualityHint),
     FrameUpdate(FrameUpdate),
+    VideoFrame(VideoFrame),
     FrameAck(FrameAck),
     CursorUpdate(CursorUpdate),
     PointerMove(PointerMove),
@@ -603,6 +625,7 @@ impl FdpMessage {
             Self::ResizeRequest(_) => MessageType::ResizeRequest,
             Self::QualityHint(_) => MessageType::QualityHint,
             Self::FrameUpdate(_) => MessageType::FrameUpdate,
+            Self::VideoFrame(_) => MessageType::VideoFrame,
             Self::FrameAck(_) => MessageType::FrameAck,
             Self::CursorUpdate(_) => MessageType::CursorUpdate,
             Self::PointerMove(_) => MessageType::PointerMove,
