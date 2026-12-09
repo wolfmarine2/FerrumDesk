@@ -271,7 +271,14 @@ where
                 // Adaptive backpressure pacing: scale the in-flight window with target FPS
                 // (3 frames at <=60 FPS, up to 8 frames at 160-165 FPS, ~50ms pipeline slack)
                 // so high-refresh streaming isn't starved by RTT/decode turnaround.
-                let max_in_flight = (current_fps / 20).clamp(3, 8);
+                // H.264 frames are large and every one must be decoded before it can be acked;
+                // a 3-frame window serializes the pipeline and caps the visible frame rate well
+                // below the encoder's capability, so video mode gets a wider window.
+                let max_in_flight = if use_h264 {
+                    (current_fps / 10).clamp(6, 12)
+                } else {
+                    (current_fps / 20).clamp(3, 8)
+                };
                 let acked = acked_worker.load(Ordering::Relaxed);
                 let in_flight = frame_id.saturating_sub(acked);
                 let pacing_ok = !use_ack_pacing

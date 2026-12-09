@@ -2,6 +2,26 @@
 
 All notable changes to **FerrumDesk** will be documented in this file.
 
+## [0.1.11] - 2026-12-09
+
+### Changed
+- **H.264 Is Now the Default, Backed by OpenH264 Instead of a Pure-Rust Encoder**:
+  - The pure-Rust `rusty_h264` encoder was measured at **199.7 ms/frame on 4K desktop content (~5 FPS)** — unusable for real-time. It is replaced by Cisco **OpenH264** (BSD-2), the real-time-tuned encoder family RustDesk-class remote desktops rely on: **17.6 ms/frame on the same content (11.3×)**, with a ~7× smaller bitstream.
+  - `--video h264` is now the **default**; `--video tiles` keeps the pixel-perfect tile path (crisp text, lowest bandwidth) for users who prefer it.
+  - BGRA→I420 conversion is delegated to OpenH264's built-in converter (**6.4 ms** at 4K) instead of a hand-written loop (**41 ms**).
+  - Encoder uses `CameraVideoRealTime` rather than `ScreenContentRealTime`: measured at 1080p, OpenH264's screen mode runs **single-threaded at 57 ms/frame** while the camera real-time mode scales across threads at **16 ms** (3.4×).
+- **Wider In-Flight Window for Video Mode**: the frame-ack backpressure window was capped at 3 frames at 60 FPS, which serialized the capture→encode→decode→ack pipeline. Video mode now allows 6–12 frames in flight: **1080p 29.4 → 52.3 FPS**, **1440p 17.5 → 32.9 FPS** measured end-to-end.
+
+### Measured end-to-end (virtual desktop, animated content)
+| Resolution | Before | After |
+| :--- | :--- | :--- |
+| 1280×800 | 53.8 FPS | **58.4 FPS** |
+| 1920×1080 | 29.4 FPS | **52.3 FPS** |
+| 2560×1440 | 17.5 FPS | **32.9 FPS** |
+| 3840×2160 | 8.4 FPS | **16.0 FPS** |
+
+4K remains CPU-bound in the software encoder (~43 ms); hardware encoding is the next step.
+
 ## [0.1.10] - 2026-12-09
 
 ### Fixed

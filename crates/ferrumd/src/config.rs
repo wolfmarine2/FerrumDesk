@@ -9,10 +9,10 @@ pub const MAX_FPS: u16 = 165;
 /// Video streaming mode selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum VideoMode {
-    /// Pure-Rust parallel tile streaming (default): lowest CPU, pixel-perfect text.
-    Auto,
-    /// Opt-in whole-frame H.264 video stream (FDP 1.1) for continuous-motion content.
+    /// Whole-frame H.264 via OpenH264 (default): high frame rate on large displays.
     H264,
+    /// Tile streaming (SolidFill/QOI/LZ4/JPEG): pixel-perfect text, minimal bandwidth.
+    Tiles,
 }
 
 /// Transport mode for `ferrumd`.
@@ -111,9 +111,10 @@ pub struct CliArgs {
     #[arg(long, default_value_t = MAX_FPS)]
     pub fps: u16,
 
-    /// Video codec mode: `auto` = pure-Rust tile streaming (lowest CPU, crisp text);
-    /// `h264` = opt-in whole-frame H.264 video (better for continuous motion/video playback).
-    #[arg(long, value_enum, default_value_t = VideoMode::Auto)]
+    /// Video codec mode: `h264` (default) streams whole frames through OpenH264 for high frame
+    /// rates on large displays; `tiles` keeps the pixel-perfect tile path (crisp text, lowest
+    /// bandwidth) at the cost of lower frame rates on 4K screens.
+    #[arg(long, value_enum, default_value_t = VideoMode::H264)]
     pub video: VideoMode,
 
     /// Initial lossy JPEG quality for high-entropy photo/video tiles (10..=100; >=95 forces lossless).

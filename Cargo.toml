@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license = "MIT"
 authors = ["zhangzc"]
@@ -26,9 +26,7 @@ lz4_flex = "0.11"
 png = "0.17"
 rand = "0.9"
 rayon = "1.10"
-rusty_h264-common = "0.17.4"
-rusty_h264-encoder = "0.17.4"
-rusty_h264-decoder = "0.17.4"
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

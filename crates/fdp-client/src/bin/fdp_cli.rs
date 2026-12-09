@@ -175,6 +175,17 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             .await?;
                     }
                     Ok(Ok(ClientEvent::Disconnected(_))) => break,
+                    Ok(Ok(ClientEvent::Stats(s))) => {
+                        // Surface the server's own capture/encode split so a low frame rate can be
+                        // attributed instead of guessed at.
+                        eprintln!(
+                            "  server: {:.1} fps | capture {:.2} ms | encode {:.2} ms | dirty {}%",
+                            f64::from(s.fps_x10) / 10.0,
+                            f64::from(s.capture_us) / 1000.0,
+                            f64::from(s.encode_us) / 1000.0,
+                            s.dirty_tile_ratio_pct
+                        );
+                    }
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => return Err(e),
                     Err(_) => break,
